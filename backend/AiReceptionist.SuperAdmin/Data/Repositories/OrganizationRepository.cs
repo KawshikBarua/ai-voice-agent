@@ -153,7 +153,7 @@ public class OrganizationRepository : IOrganizationRepository
         using var conn = _db.Create();
         return await conn.QuerySingleOrDefaultAsync<OrganizationAgent>(@"
             SELECT OrganizationId, Voice, Language, TransferNumber, RetellAgentId, RetellLlmId,
-                   RetellKnowledgeBaseId, RetellPhoneNumber, LastSyncedAt, Enabled
+                   RetellConversationFlowId, RetellKnowledgeBaseId, RetellPhoneNumber, LastSyncedAt, Enabled
             FROM AgentConfig WHERE OrganizationId = @orgId", new { orgId });
     }
 

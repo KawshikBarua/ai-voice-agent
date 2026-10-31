@@ -138,6 +138,7 @@ public class SettingsController : ControllerBase
             config.RetellPhoneNumber = existing.RetellPhoneNumber;
             config.RetellAgentId ??= existing.RetellAgentId;
             config.RetellLlmId ??= existing.RetellLlmId;
+            config.RetellConversationFlowId ??= existing.RetellConversationFlowId;
             config.LastSyncedAt = existing.LastSyncedAt;
         }
         else

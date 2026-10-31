@@ -4,7 +4,8 @@ using AiReceptionist.Api.Data.Repositories;
 
 namespace AiReceptionist.Api.Services;
 
-/// <summary>The stages of a call. Each is a Retell LLM state: its own prompt and its own tools.</summary>
+/// <summary>The stages of a call. Each is a Retell LLM state or a conversation-flow node: its own
+/// prompt and its own tools.</summary>
 public static class AgentStates
 {
     public const string Triage = "triage";

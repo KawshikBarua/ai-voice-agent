@@ -773,6 +773,10 @@ IF COL_LENGTH('AgentConfig','DetachedRetellAgentId') IS NULL ALTER TABLE AgentCo
 IF COL_LENGTH('AgentConfig','DetachedRetellLlmId') IS NULL ALTER TABLE AgentConfig ADD DetachedRetellLlmId NVARCHAR(100) NULL;
 IF COL_LENGTH('AgentConfig','DetachedRetellKnowledgeBaseId') IS NULL ALTER TABLE AgentConfig ADD DetachedRetellKnowledgeBaseId NVARCHAR(100) NULL;
 
+-- Retell is retiring multi-prompt LLMs; an agent moved onto a conversation flow keeps its id here.
+IF COL_LENGTH('AgentConfig','RetellConversationFlowId') IS NULL ALTER TABLE AgentConfig ADD RetellConversationFlowId NVARCHAR(100) NULL;
+IF COL_LENGTH('AgentConfig','DetachedRetellConversationFlowId') IS NULL ALTER TABLE AgentConfig ADD DetachedRetellConversationFlowId NVARCHAR(100) NULL;
+
 IF OBJECT_ID('TimelineEvents') IS NULL
 CREATE TABLE TimelineEvents (
     Id INT IDENTITY PRIMARY KEY,

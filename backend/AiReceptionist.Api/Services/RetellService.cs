@@ -58,7 +58,10 @@ public class RetellSyncResult
 {
     public bool Success { get; set; }
     public string? AgentId { get; set; }
+    /// <summary>The engine the agent responds with: the multi-prompt LLM, or the conversation flow
+    /// that replaces it. Exactly one is set on a successful sync.</summary>
     public string? LlmId { get; set; }
+    public string? ConversationFlowId { get; set; }
     public string? PhoneNumber { get; set; }
     /// <summary>Set when the agent synced but its phone number could not be attached. The agent
     /// is still usable (web calls, and any number already bound), so this never fails the sync.</summary>
@@ -110,9 +113,15 @@ public interface IRetellService
 }
 
 /// <summary>
-/// Pushes each tenant's AI configuration to Retell AI (SRS §14, §15):
-/// creates/updates a multi-prompt Retell LLM (general prompt, per-state prompts and tools) and the
-/// Agent bound to it.
+/// Pushes each tenant's AI configuration to Retell AI (SRS §14, §15): the call flow (a general
+/// prompt, plus a prompt and tools per stage of the call) and the Agent that responds with it.
+///
+/// The call flow is built either as a multi-prompt Retell LLM or as a conversation flow. Retell is
+/// retiring multi-prompt agents — no new ones from 15 Dec 2026, no edits from 1 Feb 2027 — so
+/// tenants move across one at a time, chosen by Retell:ConversationFlowOrgs. Retell will not
+/// change an agent's kind of engine, so a tenant that moves gets a new agent; its numbers follow
+/// it and the old agent is deleted (see RetireReplacedAgentAsync).
+///
 /// The custom tools point back at this API's /api/v1/ai/tools endpoints so the
 /// agent retrieves live data instead of hallucinating (SRS §19).
 /// </summary>
@@ -125,6 +134,7 @@ public class RetellService : IRetellService
     private readonly ICallRepository _calls;
     private readonly ICustomerRepository _customers;
     private readonly IBusinessLocationRepository _locations;
+    private readonly IConfiguration _config;
     private readonly ILogger<RetellService> _logger;
 
     /// <summary>The model behind every tenant's agent. Sent on every sync rather than left to
@@ -153,7 +163,7 @@ public class RetellService : IRetellService
 
     public RetellService(HttpClient http, IRetellConnectionRepository connection, ISettingsRepository settings,
         IPromptBuilderService prompts, ICallRepository calls, ICustomerRepository customers,
-        IBusinessLocationRepository locations,
+        IBusinessLocationRepository locations, IConfiguration config,
         ILogger<RetellService> logger)
     {
         _http = http;
@@ -163,7 +173,27 @@ public class RetellService : IRetellService
         _calls = calls;
         _customers = customers;
         _locations = locations;
+        _config = config;
         _logger = logger;
+    }
+
+    /// <summary>
+    /// Whether this organization's agent is built as a conversation flow rather than a multi-prompt
+    /// LLM. Retell:ConversationFlowOrgs is empty (nobody), "*" (everybody) or a comma-separated list
+    /// of organization ids.
+    ///
+    /// Chosen per tenant because every API start re-pushes every connected agent: a single switch
+    /// would move all of them on the first run of a build nobody had tried on a real call yet.
+    /// Read on each sync, so a tenant can be moved — or moved back — without a restart.
+    /// </summary>
+    private bool UsesConversationFlow(int orgId)
+    {
+        var setting = _config["Retell:ConversationFlowOrgs"]?.Trim();
+        if (string.IsNullOrEmpty(setting)) return false;
+        if (setting == "*") return true;
+
+        return setting.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Any(part => int.TryParse(part, out var id) && id == orgId);
     }
 
     public async Task<bool> IsConfiguredAsync()
@@ -254,40 +284,66 @@ public class RetellService : IRetellService
                 ? await PurgeRemoteResourcesAsync(agent, ct)
                 : [];
 
-            // 1) Create or update the Retell LLM: a multi-prompt LLM whose general prompt holds what
-            //    applies on every turn, with one state per stage of the call (see BuildCallFlow).
+            // 1) Create or update what the agent responds with: a general prompt that holds what
+            //    applies on every turn, and one stage per part of the call (see BuildCallFlow) —
+            //    as conversation-flow nodes, or as the states of a multi-prompt LLM.
             //    Reference content (catalogues, FAQs, policies, hours) is not sent at all: the
             //    lookup_info tool serves it from this platform's own database when a caller asks.
             var hasServiceArea = (await _locations.ListActiveAsync(orgId)).Count > 0;
-            var (generalTools, states) = BuildCallFlow(orgId, agent.TransferNumber,
+            var (generalTools, stages) = BuildCallFlow(orgId, agent.TransferNumber,
                 IndustryTemplates.Resolve(org.Industry), hasServiceArea, prompt);
-            var llmPayload = new
+
+            var usesFlow = UsesConversationFlow(orgId);
+            var engineType = usesFlow ? "conversation-flow" : "retell-llm";
+            object responseEngine;
+            if (usesFlow)
             {
-                model = LlmModel,
-                start_speaker = "agent",
-                general_prompt = prompt.General,
-                begin_message = string.IsNullOrWhiteSpace(agent.Greeting) ? null : agent.Greeting,
-                general_tools = generalTools,
-                states,
-                starting_state = AgentStates.Triage,
+                // The LLM id is left on the row: the agent stops responding with it here, but
+                // until the move is final, taking this tenant back off the list reuses it instead
+                // of building a new one.
+                agent.RetellConversationFlowId = await UpsertRemoteAsync(agent.RetellConversationFlowId,
+                    "/update-conversation-flow", "/create-conversation-flow",
+                    BuildConversationFlow(prompt, agent.Greeting, generalTools, stages),
+                    "conversation_flow_id", orgId, "conversation flow", ct);
+                responseEngine = new { type = engineType, conversation_flow_id = agent.RetellConversationFlowId };
+            }
+            else
+            {
+                var llmPayload = new
+                {
+                    model = LlmModel,
+                    start_speaker = "agent",
+                    general_prompt = prompt.General,
+                    begin_message = string.IsNullOrWhiteSpace(agent.Greeting) ? null : agent.Greeting,
+                    general_tools = generalTools,
+                    states = stages.Select(s => new
+                    {
+                        name = s.Name,
+                        state_prompt = s.Prompt,
+                        tools = s.Tools,
+                        edges = s.Edges.Select(e => new { destination_state_name = e.To, description = e.When }),
+                    }),
+                    starting_state = AgentStates.Triage,
 
-                // Sent empty, never left out: an LLM built before lookup_info still points at a
-                // Retell knowledge base, and every minute it does is billed the knowledge-base
-                // add-on — plus the chunks it retrieves, counted on every turn.
-                knowledge_base_ids = Array.Empty<string>(),
-            };
+                    // Sent empty, never left out: an LLM built before lookup_info still points at a
+                    // Retell knowledge base, and every minute it does is billed the knowledge-base
+                    // add-on — plus the chunks it retrieves, counted on every turn.
+                    knowledge_base_ids = Array.Empty<string>(),
+                };
 
-            agent.RetellLlmId = await UpsertRemoteAsync(agent.RetellLlmId, "/update-retell-llm",
-                "/create-retell-llm", llmPayload, "llm_id", orgId, "LLM", ct);
+                agent.RetellLlmId = await UpsertRemoteAsync(agent.RetellLlmId, "/update-retell-llm",
+                    "/create-retell-llm", llmPayload, "llm_id", orgId, "LLM", ct);
+                responseEngine = new { type = engineType, llm_id = agent.RetellLlmId };
+            }
 
-            // Persist immediately so a later failure can't orphan the created LLM.
+            // Persist immediately so a later failure can't orphan what was just created.
             await _settings.UpsertAgentConfigAsync(agent);
 
             // 2) With nothing pointing at it any more, the knowledge base this tenant used to have
             //    is deleted, so it stops counting against the account.
             await RetireKnowledgeBasesAsync(agent, org.Name, ct);
 
-            // 3) Create or update the Agent bound to that LLM
+            // 3) Create or update the Agent bound to it.
             var agentPayload = new
             {
                 // The org id rides along in the name so the operator's Retell dashboard shows which
@@ -296,7 +352,7 @@ public class RetellService : IRetellService
                 agent_name = $"{org.Name} — Frontly {OrgTag(orgId)}",
                 voice_id = MapVoice(agent.Voice),
                 language = string.IsNullOrWhiteSpace(agent.Language) ? "en-US" : agent.Language,
-                response_engine = new { type = "retell-llm", llm_id = agent.RetellLlmId },
+                response_engine = responseEngine,
                 webhook_url = $"{PublicBaseUrl}/api/v1/webhooks/retell",
 
                 // On for every tenant, not a per-account option: it lets the agent colour what it
@@ -309,8 +365,24 @@ public class RetellService : IRetellService
                 denoising_mode = DenoisingMode,
             };
 
-            agent.RetellAgentId = await UpsertRemoteAsync(agent.RetellAgentId, "/update-agent",
-                "/create-agent", agentPayload, "agent_id", orgId, "agent", ct);
+            // Retell refuses to move an agent onto a different kind of engine ("Cannot update
+            // response engine to different response engine type"), so a tenant changing between the
+            // LLM and the flow is given a new agent, and the one it replaces is retired in step 5
+            // once its calls reach the new one. Only asked when a change is possible at all: a
+            // tenant that has never had a flow is on the LLM, and costs no extra request.
+            var replacedAgentId = (usesFlow || !string.IsNullOrWhiteSpace(agent.RetellConversationFlowId)) &&
+                                  await EngineTypeAsync(agent.RetellAgentId, ct) is { } currentType &&
+                                  currentType != engineType
+                ? agent.RetellAgentId
+                : null;
+
+            agent.RetellAgentId = await UpsertRemoteAsync(replacedAgentId is null ? agent.RetellAgentId : null,
+                "/update-agent", "/create-agent", agentPayload, "agent_id", orgId, "agent", ct);
+
+            // Parked with the new id in the same write, so a sync that dies before step 5 leaves the
+            // old agent where the next connect's cleanup will find it, not stranded with a number.
+            if (replacedAgentId is not null && string.IsNullOrWhiteSpace(agent.DetachedRetellAgentId))
+                agent.DetachedRetellAgentId = replacedAgentId;
 
             agent.LastSyncedAt = DateTime.UtcNow;
             await _settings.UpsertAgentConfigAsync(agent);
@@ -343,14 +415,22 @@ public class RetellService : IRetellService
                 }
             }
 
-            _logger.LogInformation("Retell sync complete for org {OrgId}: agent {AgentId}, llm {LlmId}",
-                orgId, agent.RetellAgentId, agent.RetellLlmId);
+            // 5) The agent a change of engine replaced: anything still answering with it is handed
+            //    to the new one, and then it is deleted, so the tenant is back to one agent.
+            if (replacedAgentId is not null &&
+                await RetireReplacedAgentAsync(agent, replacedAgentId, org.AgentRestricted, ct) is { } retireFailure)
+                purgeFailures.Add(retireFailure);
+
+            _logger.LogInformation("Retell sync complete for org {OrgId}: agent {AgentId}, {Engine} {EngineId}",
+                orgId, agent.RetellAgentId, usesFlow ? "conversation flow" : "llm",
+                usesFlow ? agent.RetellConversationFlowId : agent.RetellLlmId);
 
             return new RetellSyncResult
             {
                 Success = true,
                 AgentId = agent.RetellAgentId,
-                LlmId = agent.RetellLlmId,
+                LlmId = usesFlow ? null : agent.RetellLlmId,
+                ConversationFlowId = usesFlow ? agent.RetellConversationFlowId : null,
                 PhoneNumber = agent.RetellPhoneNumber,
                 PhoneWarning = phoneWarning,
                 SyncedAt = agent.LastSyncedAt,
@@ -661,6 +741,67 @@ public class RetellService : IRetellService
         return null;
     }
 
+    /// <summary>The kind of engine an agent responds with ("retell-llm", "conversation-flow"), or
+    /// null when there is no such agent — which the upsert that follows deals with by creating one.</summary>
+    private async Task<string?> EngineTypeAsync(string? agentId, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(agentId)) return null;
+
+        using var response = await _http.GetAsync($"/get-agent/{agentId}", ct);
+        var body = await response.Content.ReadAsStringAsync(ct);
+        if (RetellApiException.IsMissing(response.StatusCode, body)) return null;
+        if (!response.IsSuccessStatusCode)
+            throw new RetellApiException(response.StatusCode,
+                $"Retell API GET /get-agent failed ({(int)response.StatusCode}): {body}");
+
+        using var doc = JsonDocument.Parse(body);
+        return doc.RootElement.TryGetProperty("response_engine", out var engine) ? GetStr(engine, "type") : null;
+    }
+
+    /// <summary>
+    /// Retires the agent a change of engine replaced. Every number still answering with it is handed
+    /// to the new agent first — including one attached by hand in the dashboard, which the phone
+    /// binding never touches — or released, for a restricted tenant whose calls must stay off. Only
+    /// then is it deleted, so no number is ever left pointing at an agent that no longer exists.
+    ///
+    /// Returns what could not be done, for the operator, or null. Never throws: the new agent is
+    /// already live, and the old one stays parked for the next connect's cleanup if it survives.
+    /// </summary>
+    private async Task<string?> RetireReplacedAgentAsync(Domain.AgentConfig agent, string replacedAgentId,
+        bool restricted, CancellationToken ct)
+    {
+        try
+        {
+            foreach (var number in (await ListPhoneNumbersAsync(ct)).Where(n => n.InboundAgentId == replacedAgentId))
+            {
+                await UpdateInboundAgentAsync(number.PhoneNumber, restricted ? null : agent.RetellAgentId, ct);
+                _logger.LogInformation("Moved Retell number {Phone} for org {OrgId} from agent {Old} to {New}.",
+                    number.PhoneNumber, agent.OrganizationId, replacedAgentId, restricted ? "nothing (restricted)" : agent.RetellAgentId);
+            }
+
+            using var response = await _http.DeleteAsync($"/delete-agent/{replacedAgentId}", ct);
+            var body = await response.Content.ReadAsStringAsync(ct);
+            if (!response.IsSuccessStatusCode && !RetellApiException.IsMissing(response.StatusCode, body))
+                throw new RetellApiException(response.StatusCode,
+                    $"Retell API DELETE /delete-agent failed ({(int)response.StatusCode}): {body}");
+
+            if (agent.DetachedRetellAgentId == replacedAgentId)
+            {
+                agent.DetachedRetellAgentId = null;
+                await _settings.UpsertAgentConfigAsync(agent);
+            }
+
+            _logger.LogInformation("Org {OrgId} changed engine: agent {New} replaces {Old}, which has been deleted.",
+                agent.OrganizationId, agent.RetellAgentId, replacedAgentId);
+            return null;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Could not retire Retell agent {Old} for org {OrgId}", replacedAgentId, agent.OrganizationId);
+            return $"the agent it replaced ({replacedAgentId}) could not be retired ({ex.Message})";
+        }
+    }
+
     private async Task<List<RetellPhone>> ListPhoneNumbersAsync(CancellationToken ct)
     {
         var response = await _http.GetAsync("/list-phone-numbers", ct);
@@ -818,9 +959,10 @@ public class RetellService : IRetellService
     /// the only way to guarantee an organization ends up with exactly one agent.
     ///
     /// Ownership is decided by evidence that cannot be shared with another tenant, never by name:
-    /// every LLM we build carries this organization's id inside its tool URLs, and an agent is ours
-    /// when it responds with one of those LLMs (or still wears our name tag, which catches an agent
-    /// whose LLM has already gone). Two tenants called the same thing can never collide.</summary>
+    /// every LLM and conversation flow we build carries this organization's id inside its tool URLs,
+    /// and an agent is ours when it responds with one of those (or still wears our name tag, which
+    /// catches an agent whose LLM or flow has already gone). Two tenants called the same thing can
+    /// never collide.</summary>
     private async Task<List<string>> PurgeRemoteResourcesAsync(Domain.AgentConfig agent, CancellationToken ct)
     {
         var orgId = agent.OrganizationId;
@@ -828,10 +970,12 @@ public class RetellService : IRetellService
 
         var agentIds = new HashSet<string>(StringComparer.Ordinal);
         var llmIds = new HashSet<string>(StringComparer.Ordinal);
+        var flowIds = new HashSet<string>(StringComparer.Ordinal);
         var kbIds = new HashSet<string>(StringComparer.Ordinal);
 
         Add(agentIds, agent.RetellAgentId, agent.DetachedRetellAgentId);
         Add(llmIds, agent.RetellLlmId, agent.DetachedRetellLlmId);
+        Add(flowIds, agent.RetellConversationFlowId, agent.DetachedRetellConversationFlowId);
         Add(kbIds, agent.RetellKnowledgeBaseId, agent.DetachedRetellKnowledgeBaseId);
 
         // Sweeping the account is what catches the resources no id points at any more. A failure
@@ -839,7 +983,7 @@ public class RetellService : IRetellService
         // must not be blocked because a list endpoint was unavailable.
         try
         {
-            await DiscoverOwnedResourcesAsync(orgId, agentIds, llmIds, kbIds, ct);
+            await DiscoverOwnedResourcesAsync(orgId, agentIds, llmIds, flowIds, kbIds, ct);
         }
         catch (Exception ex)
         {
@@ -848,16 +992,20 @@ public class RetellService : IRetellService
                          $"organization ({ex.Message})");
         }
 
-        if (agentIds.Count == 0 && llmIds.Count == 0 && kbIds.Count == 0)
+        if (agentIds.Count == 0 && llmIds.Count == 0 && flowIds.Count == 0 && kbIds.Count == 0)
             return failures;
 
-        // Agents first: Retell rejects deleting an LLM while an agent still responds with it, so
-        // an agent left in place would keep its whole chain alive behind it.
+        // Agents first: Retell rejects deleting an LLM or a flow while an agent still responds with
+        // it, so an agent left in place would keep its whole chain alive behind it.
         foreach (var id in agentIds)
             await DeleteAsync($"/delete-agent/{id}", "agent", id);
 
         // force_delete because an agent we could not remove — or one belonging to nobody — must not
-        // strand the LLM. The agents that reference it are this organization's own, and are gone.
+        // strand the LLM or flow. The agents that reference them are this organization's own, and
+        // are gone.
+        foreach (var id in flowIds)
+            await DeleteAsync($"/delete-conversation-flow/{id}?force_delete=true", "conversation flow", id);
+
         foreach (var id in llmIds)
             await DeleteAsync($"/delete-retell-llm/{id}?force_delete=true", "LLM", id);
 
@@ -866,14 +1014,16 @@ public class RetellService : IRetellService
 
         _logger.LogInformation(
             "Cleared Retell resources for org {OrgId} ahead of a fresh connect: {Agents} agent(s), " +
-            "{Llms} LLM(s), {Kbs} knowledge base(s), {Failures} failure(s).",
-            orgId, agentIds.Count, llmIds.Count, kbIds.Count, failures.Count);
+            "{Llms} LLM(s), {Flows} conversation flow(s), {Kbs} knowledge base(s), {Failures} failure(s).",
+            orgId, agentIds.Count, llmIds.Count, flowIds.Count, kbIds.Count, failures.Count);
 
         agent.RetellAgentId = null;
         agent.RetellLlmId = null;
+        agent.RetellConversationFlowId = null;
         agent.RetellKnowledgeBaseId = null;
         agent.DetachedRetellAgentId = null;
         agent.DetachedRetellLlmId = null;
+        agent.DetachedRetellConversationFlowId = null;
         agent.DetachedRetellKnowledgeBaseId = null;
         await _settings.UpsertAgentConfigAsync(agent);
 
@@ -912,10 +1062,11 @@ public class RetellService : IRetellService
         }
     }
 
-    /// <summary>Adds to the given sets every agent, LLM and knowledge base on the Retell account
-    /// that demonstrably belongs to this organization, including ones no stored id refers to.</summary>
+    /// <summary>Adds to the given sets every agent, LLM, conversation flow and knowledge base on the
+    /// Retell account that demonstrably belongs to this organization, including ones no stored id
+    /// refers to.</summary>
     private async Task DiscoverOwnedResourcesAsync(int orgId, HashSet<string> agentIds,
-        HashSet<string> llmIds, HashSet<string> kbIds, CancellationToken ct)
+        HashSet<string> llmIds, HashSet<string> flowIds, HashSet<string> kbIds, CancellationToken ct)
     {
         // The proof of ownership: every tool we generate is addressed to this organization's own
         // endpoint. The trailing slash matters — without it org 1 would claim org 12's LLM.
@@ -936,6 +1087,27 @@ public class RetellService : IRetellService
             if (llm.TryGetProperty("knowledge_base_ids", out var kbs) && kbs.ValueKind == JsonValueKind.Array)
                 foreach (var kb in kbs.EnumerateArray())
                     if (kb.GetString() is { Length: > 0 } kbId) kbIds.Add(kbId);
+        }
+
+        // The same proof for conversation flows. Retell does not promise that a listed flow carries
+        // its nodes, so one listed without them is fetched whole — only ever on a connect.
+        foreach (var listed in await ListAllAsync("/v2/list-conversation-flows", "/list-conversation-flows",
+                     HttpMethod.Get, ct))
+        {
+            var id = GetStr(listed, "conversation_flow_id");
+            if (id is null || flowIds.Contains(id)) continue;
+
+            var flow = listed;
+            if (!listed.TryGetProperty("nodes", out var nodes) || nodes.ValueKind != JsonValueKind.Array)
+            {
+                using var response = await _http.GetAsync($"/get-conversation-flow/{id}", ct);
+                if (!response.IsSuccessStatusCode) continue;
+                using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+                flow = doc.RootElement.Clone();
+            }
+
+            if (ToolLists(flow).Any(tools => tools.Contains(toolPath, StringComparison.Ordinal)))
+                flowIds.Add(id);
         }
 
         var nameTag = OrgTag(orgId);
@@ -960,9 +1132,9 @@ public class RetellService : IRetellService
                 continue;
             }
 
-            // The list response carries no response engine, so ownership by LLM needs the agent
-            // itself. Only reached on a connect, against one Retell account's worth of agents.
-            if (llmIds.Count == 0) continue;
+            // The list response carries no response engine, so ownership by LLM or flow needs the
+            // agent itself. Only reached on a connect, against one Retell account's worth of agents.
+            if (llmIds.Count == 0 && flowIds.Count == 0) continue;
             try
             {
                 var response = await _http.GetAsync($"/get-agent/{id}", ct);
@@ -970,7 +1142,8 @@ public class RetellService : IRetellService
 
                 using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
                 if (doc.RootElement.TryGetProperty("response_engine", out var engine) &&
-                    GetStr(engine, "llm_id") is { } engineLlmId && llmIds.Contains(engineLlmId))
+                    ((GetStr(engine, "llm_id") is { } engineLlmId && llmIds.Contains(engineLlmId)) ||
+                     (GetStr(engine, "conversation_flow_id") is { } engineFlowId && flowIds.Contains(engineFlowId))))
                     agentIds.Add(id);
             }
             catch (Exception ex)
@@ -981,14 +1154,19 @@ public class RetellService : IRetellService
         }
     }
 
-    /// <summary>The raw JSON of every tool list on a Retell LLM, whichever shape it was built in.</summary>
-    private static IEnumerable<string> ToolLists(JsonElement llm)
+    /// <summary>The raw JSON of every tool list on a Retell LLM or conversation flow, whichever shape
+    /// it was built in: an LLM's general tools and per-state tools, a flow's shared tools and
+    /// per-node tools.</summary>
+    private static IEnumerable<string> ToolLists(JsonElement engine)
     {
-        if (llm.TryGetProperty("general_tools", out var general)) yield return general.GetRawText();
-        if (llm.TryGetProperty("states", out var states) && states.ValueKind == JsonValueKind.Array)
-            foreach (var state in states.EnumerateArray())
-                if (state.ValueKind == JsonValueKind.Object && state.TryGetProperty("tools", out var tools))
-                    yield return tools.GetRawText();
+        if (engine.TryGetProperty("general_tools", out var general)) yield return general.GetRawText();
+        if (engine.TryGetProperty("tools", out var shared)) yield return shared.GetRawText();
+
+        foreach (var stages in new[] { "states", "nodes" })
+            if (engine.TryGetProperty(stages, out var list) && list.ValueKind == JsonValueKind.Array)
+                foreach (var stage in list.EnumerateArray())
+                    if (stage.ValueKind == JsonValueKind.Object && stage.TryGetProperty("tools", out var tools))
+                        yield return tools.GetRawText();
     }
 
     /// <summary>Reads every page of a Retell list endpoint. Falls back to the unversioned path so a
@@ -1140,215 +1318,137 @@ public class RetellService : IRetellService
     /// other provider would take it away without saying so.</summary>
     private string MapVoice(string? voice) => RetellVoices.Resolve(voice, _defaultVoiceId);
 
+    /// <summary>A stage as Retell receives it: the shared stage, with its tools in Retell's shape.
+    /// A state of the multi-prompt LLM, or a node of the flow.</summary>
+    private sealed record RetellStage(string Name, string Prompt, object[] Tools, IReadOnlyList<CallEdge> Edges);
+
     /// <summary>
-    /// The call as Retell runs it: the tools every state may use, and the states themselves — each
-    /// with its own prompt, only the tools that stage of the call needs, and the edges it may leave
-    /// by. Fewer tools in front of the model on a turn means fewer wrong calls and a faster reply.
-    ///
-    /// Edges carry no parameters on purpose. Retell would substitute them into later state prompts
-    /// as dynamic variables, which puts words the caller chose into the instructions the agent
-    /// obeys. The conversation already holds the time they picked; nothing needs copying out of it.
+    /// The shared call flow (see <see cref="CallFlowBuilder"/>) in Retell's terms. Custom tools are
+    /// addressed to this API with the organization's token in the URL, because Retell does not sign
+    /// custom-function calls; a tool's filler line becomes speak_during_execution.
     /// </summary>
-    private (List<object> GeneralTools, List<object> States) BuildCallFlow(int orgId, string? transferNumber,
+    private (List<object> GeneralTools, List<RetellStage> Stages) BuildCallFlow(int orgId, string? transferNumber,
         IndustryProfile profile, bool hasServiceArea, AgentPrompt prompt)
     {
-        // On-site trades cannot dispatch without an address, so Retell must collect it. The phone is
-        // not required: when the caller wants the number they are calling from, use_caller_number
-        // stands in for it and the server reads the number off the call.
-        string[] requiredBookingFields = profile.IsFieldService
-            ? ["name", "service", "start_time", "service_address"]
-            : ["name", "service", "start_time"];
+        var flow = CallFlowBuilder.Build(profile, hasServiceArea, transferNumber, prompt);
 
         var toolBase = $"{PublicBaseUrl}/api/v1/ai/tools/{orgId}";
-        // Retell does not sign custom-function calls, so the shared secret rides in the URL.
         var token = RetellSignature.ToolToken(_apiKey!, orgId);
 
-        // speak_during_execution makes the agent fill the silence while a tool runs. On a lookup
-        // that returns instantly it produces a stock "one moment please" on every single turn,
-        // which is most of what makes an agent sound like software — so it is opt-in per tool,
-        // and the filler is phrased for that specific wait.
-        object Custom(string name, string description, object properties, string[] required,
-            string? whileWaiting = null) => new
+        object Tool(CallTool tool) => tool.Kind switch
         {
-            type = "custom",
-            name,
-            description,
-            url = $"{toolBase}/{name}?k={token}",
-            speak_during_execution = whileWaiting is not null,
-            speak_after_execution = true,
-            execution_message_description = whileWaiting,
-            parameters = new { type = "object", properties, required },
-        };
-
-        var str = (string desc) => new { type = "string", description = desc };
-
-        // Never a number the model has to come up with: it cannot see the caller's, and asked for
-        // "the one I'm calling from" it used to read out whatever number it could find.
-        var useCallerNumber = str("'true' to use the number they are calling from; then leave phone out.");
-        var phoneGiven = str("A different number they gave, if any.");
-
-        var identifyCustomer = Custom("identify_customer",
-            "Check whether the caller has been here before, by confirmed name and chosen number. Call it once while " +
-            "taking booking details, or as soon as they say the job is where it was last time — it returns that address.",
-            new { name = str("Full name, as confirmed"), use_caller_number = useCallerNumber, phone = phoneGiven },
-            ["name"]);
-
-        var checkAvailability = Custom("check_availability",
-            "Open slots on ONE date. Call it once the caller has named a day, then keep the times for the rest of " +
-            "the call. Call it again only for a different date, or after a booking failed because the slot went. " +
-            "It only offers times inside opening hours, on open days, with someone free to take them.",
-            new
+            CallToolKind.Custom => new
             {
-                date = str("YYYY-MM-DD, or the caller's own words: 'today', 'tomorrow', 'friday'"),
-                service = str("Service name, to size the slot"),
+                type = "custom",
+                name = tool.Name,
+                description = tool.Description,
+                url = $"{toolBase}/{tool.Name}?k={token}",
+                speak_during_execution = tool.WhileWaiting is not null,
+                speak_after_execution = true,
+                execution_message_description = tool.WhileWaiting,
+                parameters = tool.Parameters,
             },
-            ["date"],
-            whileWaiting: "Say something short and natural like 'let me have a look' — one short phrase only, never mention checking a system.");
-
-        var bookAppointment = Custom("book_appointment",
-            "Book the appointment, only after the caller has said yes to the day, time and service read back to them.",
-            new
-            {
-                name = str("Full name, exactly as they confirmed it"),
-                use_caller_number = useCallerNumber,
-                phone = phoneGiven,
-                service = str("Requested service name"),
-                date = str("The day as the caller put it ('tomorrow', 'next Friday') or the date check_availability " +
-                           "returned. Always send it — it decides the day."),
-                start_time = str("The agreed local time, 24-hour, e.g. 14:30 — exactly the time the caller agreed, " +
-                                 "with no timezone or 'Z'."),
-                service_address = str("Full address of the job with any access details (flat, gate code). Required for on-site trades."),
-                is_emergency = str("'true' if it is urgent"),
-                notes = str("The problem, and anything else the visit needs"),
-            },
-            requiredBookingFields,
-            whileWaiting: "Say something short like 'right, let me get that booked in' — one short phrase only.");
-
-        var cancelAppointment = Custom("cancel_appointment",
-            "Cancel their appointment once they confirm. Needs the name on it; if they have several, ask which.",
-            new
-            {
-                use_caller_number = useCallerNumber,
-                phone = phoneGiven,
-                name = str("Full name on the booking"),
-                date = str("Appointment date, only if they have several"),
-                service = str("Service, only if they have several"),
-            },
-            ["name"]);
-
-        var rescheduleAppointment = Custom("reschedule_appointment",
-            "Move their appointment to a new agreed time. Needs the name on it.",
-            new
-            {
-                use_caller_number = useCallerNumber,
-                phone = phoneGiven,
-                name = str("Full name on the booking"),
-                new_date = str("The new day as the caller put it ('tomorrow', 'next Friday') or the date " +
-                               "check_availability returned. Always send it — it decides the day."),
-                new_time = str("The agreed new local time, 24-hour, e.g. 09:15 — no timezone or 'Z'."),
-                date = str("CURRENT appointment date, only if they have several"),
-                service = str("Service, only if they have several"),
-            },
-            ["name", "new_time"]);
-
-        var checkAppointment = Custom("check_appointment",
-            "Check the caller's next appointment, its status and payment status.",
-            new
-            {
-                use_caller_number = useCallerNumber,
-                phone = phoneGiven,
-                name = str("Full name on the booking"),
-                date = str("Appointment date, only if they have several"),
-                service = str("Service, only if they have several"),
-            },
-            Array.Empty<string>());
-
-        // Prices, services, hours, policies and FAQs, served from this platform's database when the
-        // caller asks. Offered in every state, because "how much is that?" can come at any point —
-        // and with no filler line: the lookup is a few milliseconds, so a "one moment" would be the
-        // only pause in it.
-        var lookupInfo = Custom("lookup_info",
-            "Look up a fact about this business — a price, a service, opening hours or closures, a policy, an FAQ. " +
-            "Call it when the caller asks something you have not already been told on this call. Never answer " +
-            "one of these from memory.",
-            new { question = str("What they want to know, in a few words. Use a name from your topic list where one fits.") },
-            ["question"]);
-
-        var generalTools = new List<object>
-        {
-            lookupInfo,
-            new { type = "end_call", name = "end_call", description = "End the call politely once the caller has no further requests." },
-        };
-
-        // Retell requires strict E.164 (no spaces/dashes) — normalize before sending.
-        var transferE164 = PhoneUtil.Normalize(transferNumber);
-        if (transferE164.Length > 0)
-        {
-            generalTools.Add(new
+            CallToolKind.EndCall => new { type = "end_call", name = tool.Name, description = tool.Description },
+            CallToolKind.TransferCall => new
             {
                 type = "transfer_call",
-                name = "transfer_to_human",
-                description = "Transfer the caller to a human when they ask for a person or when you are uncertain how to help.",
-                transfer_destination = new { type = "predefined", number = transferE164 },
+                name = tool.Name,
+                description = tool.Description,
+                transfer_destination = new { type = "predefined", number = tool.TransferTo },
                 transfer_option = new { type = "cold_transfer" },
+            },
+            _ => throw new InvalidOperationException($"Retell has no equivalent of a {tool.Kind} tool."),
+        };
+
+        return (flow.GeneralTools.Select(Tool).ToList(),
+            flow.Stages.Select(s => new RetellStage(s.Name, s.Prompt, s.Tools.Select(Tool).ToArray(), s.Edges)).ToList());
+    }
+
+    /// <summary>The flow's opening node, which says the tenant's greeting word for word.</summary>
+    private const string GreetingNode = "greeting";
+
+    /// <summary>Where each node sits on the Retell dashboard's canvas, left to right in call order,
+    /// so an operator opening the flow sees the call laid out rather than five nodes in a pile.</summary>
+    private static readonly Dictionary<string, (int X, int Y)> NodePositions = new()
+    {
+        [GreetingNode] = (0, 0),
+        [AgentStates.Triage] = (450, 0),
+        [AgentStates.Scheduling] = (900, -250),
+        [AgentStates.Booking] = (1350, -250),
+        [AgentStates.ExistingBooking] = (900, 250),
+    };
+
+    /// <summary>
+    /// The call flow as a Retell conversation flow: the general prompt as the flow's global prompt,
+    /// and each stage as a subagent node — the node type that may hold tools since Retell stopped
+    /// accepting them on conversation nodes. The general tools go on every node, because a flow has
+    /// no list the nodes share the way an LLM's general_tools are shared by its states.
+    ///
+    /// A flow has no begin message either. Its first node speaks instead, so a greeting node says
+    /// the tenant's greeting as static text — exactly as written, never paraphrased by the model —
+    /// and then routes the caller's first answer the way triage would. Anything triage would not
+    /// route yet falls through to triage itself.
+    ///
+    /// Edges become prompt transitions with the same wording as the LLM's edges. They are judged by
+    /// the model after each caller turn rather than taken as a tool call, which is the one place a
+    /// flow can route differently from the states it replaces.
+    /// </summary>
+    private static object BuildConversationFlow(AgentPrompt prompt, string? greeting,
+        List<object> generalTools, List<RetellStage> stages)
+    {
+        object Edge(string from, CallEdge edge) => new
+        {
+            id = $"{from}-to-{edge.To}",
+            destination_node_id = edge.To,
+            transition_condition = new { type = "prompt", prompt = edge.When },
+        };
+
+        object Position(string node) => new { x = NodePositions[node].X, y = NodePositions[node].Y };
+
+        var nodes = new List<object>();
+        var hasGreeting = !string.IsNullOrWhiteSpace(greeting);
+        if (hasGreeting)
+        {
+            var triage = stages.Single(s => s.Name == AgentStates.Triage);
+            nodes.Add(new
+            {
+                id = GreetingNode,
+                name = "Greeting",
+                type = "conversation",
+                instruction = new { type = "static_text", text = greeting },
+                edges = triage.Edges.Select(e => Edge(GreetingNode, e)),
+                // Retell fixes the wording of an else edge; it is taken when no other edge applies.
+                else_edge = new
+                {
+                    id = $"{GreetingNode}-to-{AgentStates.Triage}",
+                    destination_node_id = AgentStates.Triage,
+                    transition_condition = new { type = "prompt", prompt = "Else" },
+                },
+                display_position = Position(GreetingNode),
             });
         }
 
-        // Finding a time is where an address is taken, so the area check lives there — offered only
-        // to businesses that have drawn a coverage area, so nobody else's agent changes — along with
-        // the customer lookup wherever "the same place as last time" can come up.
-        var schedulingTools = new List<object> { checkAvailability };
-        if (hasServiceArea)
-            schedulingTools.Add(Custom("check_service_area",
-                "Check an address is real and inside the area this business covers, and say what to do next. Call it " +
-                "as soon as the caller gives an address — even just a street and number, it searches this business's " +
-                "own area first — and again only when they correct or add to it.",
-                new { address = str("The address as the caller said it, however partial. Include the town only if they gave one.") },
-                ["address"],
-                whileWaiting: "Say something short and natural like 'let me just check we come out that way' — one short phrase only."));
-        if (hasServiceArea || profile.IsFieldService)
-            schedulingTools.Add(identifyCustomer);
-
-        // Retell rejects a state machine it cannot resolve with a flat 4xx on the sync, naming
-        // nothing. These two say which edge or which state is at fault, so a wrong name here is a
-        // line number rather than an afternoon.
-        object Edge(string to, string when) => AgentStates.All.Contains(to)
-            ? new { destination_state_name = to, description = when }
-            : throw new InvalidOperationException($"Retell edge points at unknown state '{to}'.");
-
-        object State(string name, object[] stateTools, params object[] edges) => new
+        nodes.AddRange(stages.Select(s => (object)new
         {
-            name,
-            state_prompt = prompt.States.TryGetValue(name, out var statePrompt) ? statePrompt
-                : throw new InvalidOperationException($"No prompt was built for Retell state '{name}'."),
-            tools = stateTools,
-            edges,
-        };
+            id = s.Name,
+            name = char.ToUpperInvariant(s.Name[0]) + s.Name[1..].Replace('_', ' '),
+            type = "subagent",
+            instruction = new { type = "prompt", text = s.Prompt },
+            tools = generalTools.Concat(s.Tools),
+            edges = s.Edges.Select(e => Edge(s.Name, e)),
+            display_position = Position(s.Name),
+        }));
 
-        var states = new List<object>
+        return new
         {
-            State(AgentStates.Triage, [],
-                Edge(AgentStates.Scheduling, "The caller wants to book a new appointment or visit."),
-                Edge(AgentStates.ExistingBooking,
-                    "The caller wants to check, move or cancel an appointment they already have.")),
+            start_speaker = "agent",
+            start_node_id = hasGreeting ? GreetingNode : AgentStates.Triage,
+            global_prompt = prompt.General,
+            model_config = new { type = "cascading", primary = new { model = LlmModel } },
+            nodes,
 
-            State(AgentStates.Scheduling, schedulingTools.ToArray(),
-                Edge(AgentStates.Booking, profile.IsFieldService
-                    ? "The caller has agreed an arrival window from the ones check_availability returned, and the address is taken."
-                    : "The caller has agreed a time from the ones check_availability returned."),
-                Edge(AgentStates.ExistingBooking, "The caller actually means an appointment they already have.")),
-
-            State(AgentStates.Booking, [identifyCustomer, bookAppointment],
-                Edge(AgentStates.Scheduling,
-                    "The agreed time was taken before it could be booked, the caller wants a different time, " +
-                    "or, once this booking is done, they want another new one."),
-                Edge(AgentStates.ExistingBooking,
-                    "The caller wants to check, move or cancel an appointment they already have.")),
-
-            State(AgentStates.ExistingBooking, [checkAppointment, rescheduleAppointment, cancelAppointment, checkAvailability],
-                Edge(AgentStates.Scheduling, "The caller wants to book a new appointment as well.")),
+            // Sent empty for the same reason as on the LLM: a knowledge base is billed per minute.
+            knowledge_base_ids = Array.Empty<string>(),
         };
-
-        return (generalTools, states);
     }
 }

@@ -485,17 +485,20 @@ public class SettingsRepository : ISettingsRepository
             USING (SELECT @OrganizationId AS OrganizationId) AS s ON t.OrganizationId = s.OrganizationId
             WHEN MATCHED THEN UPDATE SET Voice=@Voice, Language=@Language, Greeting=@Greeting,
                 TransferNumber=@TransferNumber, RetellAgentId=@RetellAgentId, RetellLlmId=@RetellLlmId,
-                RetellKnowledgeBaseId=@RetellKnowledgeBaseId,
+                RetellConversationFlowId=@RetellConversationFlowId, RetellKnowledgeBaseId=@RetellKnowledgeBaseId,
                 DetachedRetellAgentId=@DetachedRetellAgentId, DetachedRetellLlmId=@DetachedRetellLlmId,
+                DetachedRetellConversationFlowId=@DetachedRetellConversationFlowId,
                 DetachedRetellKnowledgeBaseId=@DetachedRetellKnowledgeBaseId,
                 RetellPhoneNumber=@RetellPhoneNumber, LastSyncedAt=@LastSyncedAt, Enabled=@Enabled,
                 EnabledToolsJson=@EnabledToolsJson, ModifiedAt=GETUTCDATE()
             WHEN NOT MATCHED THEN INSERT (OrganizationId, Voice, Language, Greeting, TransferNumber,
-                RetellAgentId, RetellLlmId, RetellKnowledgeBaseId, DetachedRetellAgentId, DetachedRetellLlmId,
-                DetachedRetellKnowledgeBaseId, RetellPhoneNumber, LastSyncedAt, Enabled, EnabledToolsJson)
+                RetellAgentId, RetellLlmId, RetellConversationFlowId, RetellKnowledgeBaseId, DetachedRetellAgentId,
+                DetachedRetellLlmId, DetachedRetellConversationFlowId, DetachedRetellKnowledgeBaseId,
+                RetellPhoneNumber, LastSyncedAt, Enabled, EnabledToolsJson)
                 VALUES (@OrganizationId, @Voice, @Language, @Greeting, @TransferNumber,
-                @RetellAgentId, @RetellLlmId, @RetellKnowledgeBaseId, @DetachedRetellAgentId, @DetachedRetellLlmId,
-                @DetachedRetellKnowledgeBaseId, @RetellPhoneNumber, @LastSyncedAt, @Enabled, @EnabledToolsJson);", c);
+                @RetellAgentId, @RetellLlmId, @RetellConversationFlowId, @RetellKnowledgeBaseId, @DetachedRetellAgentId,
+                @DetachedRetellLlmId, @DetachedRetellConversationFlowId, @DetachedRetellKnowledgeBaseId,
+                @RetellPhoneNumber, @LastSyncedAt, @Enabled, @EnabledToolsJson);", c);
 
         // Connecting, disconnecting or stopping an agent all land here, and every one of them has
         // to be true for the very next webhook — this is the linkage that decides which tenant a

@@ -494,6 +494,11 @@ public class AgentConfig
     public string? TransferNumber { get; set; }
     public string? RetellAgentId { get; set; }
     public string? RetellLlmId { get; set; }
+
+    /// <summary>The conversation flow the agent responds with once this tenant is moved off the
+    /// multi-prompt LLM Retell is retiring (see RetellService). The LLM id is kept beside it until
+    /// the move is final, so moving the tenant back reuses that LLM rather than rebuilding it.</summary>
+    public string? RetellConversationFlowId { get; set; }
     public string? RetellKnowledgeBaseId { get; set; }
     public string? RetellPhoneNumber { get; set; }
 
@@ -504,6 +509,7 @@ public class AgentConfig
     // here before it creates anything, which is what keeps one tenant to one set of resources.
     public string? DetachedRetellAgentId { get; set; }
     public string? DetachedRetellLlmId { get; set; }
+    public string? DetachedRetellConversationFlowId { get; set; }
     public string? DetachedRetellKnowledgeBaseId { get; set; }
 
     public DateTime? LastSyncedAt { get; set; }

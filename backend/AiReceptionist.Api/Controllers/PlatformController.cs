@@ -264,6 +264,7 @@ public class PlatformController : ControllerBase
         {
             agentId = result.AgentId,
             llmId = result.LlmId,
+            conversationFlowId = result.ConversationFlowId,
             phoneNumber = result.PhoneNumber,
             phoneWarning = result.PhoneWarning,
             cleanupWarning = result.CleanupWarning,
@@ -377,10 +378,12 @@ public class PlatformController : ControllerBase
 
         agent.DetachedRetellAgentId = agent.RetellAgentId ?? agent.DetachedRetellAgentId;
         agent.DetachedRetellLlmId = agent.RetellLlmId ?? agent.DetachedRetellLlmId;
+        agent.DetachedRetellConversationFlowId = agent.RetellConversationFlowId ?? agent.DetachedRetellConversationFlowId;
         agent.DetachedRetellKnowledgeBaseId = agent.RetellKnowledgeBaseId ?? agent.DetachedRetellKnowledgeBaseId;
 
         agent.RetellAgentId = null;
         agent.RetellLlmId = null;
+        agent.RetellConversationFlowId = null;
         agent.RetellKnowledgeBaseId = null;
         agent.LastSyncedAt = null;
         await _settings.UpsertAgentConfigAsync(agent);

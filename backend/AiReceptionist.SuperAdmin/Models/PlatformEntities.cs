@@ -77,6 +77,7 @@ public class OrganizationAgent
     public string? TransferNumber { get; set; }
     public string? RetellAgentId { get; set; }
     public string? RetellLlmId { get; set; }
+    public string? RetellConversationFlowId { get; set; }
     public string? RetellKnowledgeBaseId { get; set; }
     public string? RetellPhoneNumber { get; set; }
     public DateTime? LastSyncedAt { get; set; }

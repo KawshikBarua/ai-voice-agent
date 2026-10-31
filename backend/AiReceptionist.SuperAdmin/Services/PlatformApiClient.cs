@@ -75,6 +75,7 @@ public class RetellSyncOutcome
     public string? Message { get; set; }
     public string? AgentId { get; set; }
     public string? LlmId { get; set; }
+    public string? ConversationFlowId { get; set; }
     public string? PhoneNumber { get; set; }
     public string? PhoneWarning { get; set; }
 

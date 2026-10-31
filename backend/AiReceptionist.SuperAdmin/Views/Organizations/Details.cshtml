@@ -112,6 +112,10 @@
         {
             <div class="kv"><span>Agent id</span><span class="mono">@agent.RetellAgentId</span></div>
             <div class="kv"><span>LLM id</span><span class="mono">@(agent.RetellLlmId ?? "—")</span></div>
+            @if (!string.IsNullOrWhiteSpace(agent.RetellConversationFlowId))
+            {
+                <div class="kv"><span>Conversation flow id</span><span class="mono">@agent.RetellConversationFlowId</span></div>
+            }
             <div class="kv"><span>Phone number</span><span class="mono">@(agent.RetellPhoneNumber ?? "not set")</span></div>
             <div class="kv"><span>Transfer number</span><span class="mono">@(agent.TransferNumber ?? "not set")</span></div>
             <div class="kv"><span>Voice / language</span><span>@agent.Voice · @agent.Language</span></div>
