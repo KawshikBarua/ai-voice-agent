@@ -76,6 +76,19 @@ export async function fetchAgentConfig(orgId: number): Promise<AgentConfig> {
   return (await response.json()) as AgentConfig;
 }
 
+/** The call config for a phone call, found by the number the caller dialled; null when no
+ * organization has that number. */
+export async function fetchAgentConfigByNumber(dialed: string): Promise<AgentConfig | null> {
+  const response = await fetch(`${apiBase()}/api/v1/voice/agent/by-number/config?to=${encodeURIComponent(dialed)}`, {
+    headers: { 'X-Agent-Key': setting('FRONTLY_AGENT_KEY') },
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (response.status === 404) return null;
+  if (!response.ok)
+    throw new Error(`The Frontly API refused the call config for ${dialed}: ${response.status} ${await response.text()}`);
+  return (await response.json()) as AgentConfig;
+}
+
 /**
  * Runs a custom tool on the Frontly API and returns its reply for the model to read. A 403 is the
  * account's refusal, worded for the model to act on, so it is returned like any other answer;

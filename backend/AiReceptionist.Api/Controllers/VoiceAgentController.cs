@@ -127,6 +127,30 @@ public class VoiceAgentController : ControllerBase
     }
 
     /// <summary>
+    /// The same config, for a phone call: found by the number the caller dialled, which the agent
+    /// reads off the call (LiveKit's <c>sip.trunkPhoneNumber</c>). One trunk and one dispatch rule
+    /// serve every tenant's number, so the number is the only thing that says whose call it is —
+    /// matched against the phone number set for each organization in the super admin console.
+    /// </summary>
+    [HttpGet("agent/by-number/config")]
+    [VoiceAgentKey]
+    public async Task<IActionResult> GetAgentConfigByNumber([FromQuery] string? to)
+    {
+        var dialed = PhoneUtil.ToE164(to);
+        if (dialed is null) return BadRequest(new { error = "Give the dialled number in international format." });
+
+        // No organization is excluded: every live organization's number is a candidate.
+        var orgId = await _settings.FindOrganizationByRetellPhoneNumberAsync(dialed, excludeOrgId: 0);
+        if (orgId is null)
+        {
+            _logger.LogWarning("A call to {Number} reached the voice agent, but no organization has that number.", dialed);
+            return NotFound(new { error = $"No organization answers {dialed}." });
+        }
+
+        return await GetAgentConfig(orgId.Value);
+    }
+
+    /// <summary>
     /// A browser test call to this organization's LiveKit agent: a token for a fresh room that has
     /// LiveKit dispatch the agent into it, and a link that joins the room from LiveKit Meet with a
     /// microphone. Platform-only, because the call books and reads real data for the tenant.

@@ -39,6 +39,27 @@ $key = (Get-Content ..\backend\AiReceptionist.Api\appsettings.Local.json | Conve
 Open the printed link: LiveKit Meet joins the room with your microphone, and the agent answers as
 that organization (here, organization 1). The link is good for 30 minutes.
 
+## Phone calls
+
+One LiveKit inbound trunk takes every Frontly number, and one dispatch rule puts each call in a
+`call-…` room with the agent. The agent finds the tenant by the number dialled, matched against the
+phone number set for the organization in the super admin console.
+
+1. In the carrier, point the number at LiveKit. For Twilio: Elastic SIP Trunking → a trunk whose
+   Origination URI is this project's SIP URI (LiveKit Cloud → Settings → Project) followed by
+   `;transport=tcp`, with the number attached to it. Turn on Call Transfer (SIP REFER) and PSTN
+   transfer so the agent can hand callers to a person.
+2. Add the number to LiveKit: `node scripts/setup-telephony.ts +15551234567` (`--show` lists what
+   is set up). Safe to run again.
+3. In the API, list the tenant in `VoiceAgent:LiveKitOrgs` (so Retell stops claiming its number)
+   and set the number on the organization in the super admin console.
+
+`npm run live-test -- --as-phone +15551234567` checks all of it but the carrier: it joins the way a
+phone call does, with no organization named, so the agent has to find the tenant by the number.
+
+A caller who goes quiet is asked once whether they are still there, and the call ends if the
+silence goes on; silence straight after the agent's goodbye ends it at once.
+
 ## Checks
 
 ```bash

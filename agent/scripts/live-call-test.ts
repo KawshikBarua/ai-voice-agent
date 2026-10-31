@@ -2,28 +2,56 @@
 // in place and both the API and `npm run dev` are running:
 //
 //   node scripts/live-call-test.ts [orgId]
+//   node scripts/live-call-test.ts --as-phone <dialled number> [caller number]
 //
 // Joins a test room the way a browser would (token from the API's test-session endpoint), prints
 // the agent's spoken replies from its transcription stream, and types caller messages on the
 // lk.chat topic, which the agent takes as the caller's words. That exercises dispatch, the config
 // fetch, the LLM, tools and stage handoffs for real. It stops short of booking anything.
+//
+// --as-phone joins the way a phone call does instead: no organization in the dispatch, and the
+// sip.trunkPhoneNumber / sip.phoneNumber attributes a SIP caller carries, so the agent has to find
+// the tenant by the number dialled. Everything but the carrier.
 
 import { type Participant, ParticipantKind, Room, RoomEvent } from '@livekit/rtc-node';
+import { AccessToken, RoomAgentDispatch, RoomConfiguration } from 'livekit-server-sdk';
 import { readFileSync } from 'node:fs';
 
 process.loadEnvFile(new URL('../.env.local', import.meta.url));
-const orgId = Number(process.argv[2] ?? process.env.DEFAULT_ORG_ID ?? 1);
 const apiBase = (process.env.FRONTLY_API_BASE_URL ?? 'http://localhost:5200').replace(/\/+$/, '');
-const apiSettings = JSON.parse(
-  readFileSync(new URL('../../backend/AiReceptionist.Api/appsettings.Local.json', import.meta.url), 'utf8').replace(/^﻿/, ''),
-);
+const phoneArg = process.argv.indexOf('--as-phone');
 
-const created = await fetch(`${apiBase}/api/v1/voice/test-session/${orgId}`, {
-  method: 'POST',
-  headers: { 'X-Platform-Key': apiSettings.Platform.AdminKey },
-});
-if (!created.ok) throw new Error(`test-session failed: ${created.status} ${await created.text()}`);
-const { data } = (await created.json()) as { data: { url: string; token: string; room: string } };
+async function testSession(): Promise<{ url: string; token: string; room: string }> {
+  const orgId = Number(process.argv[2] ?? process.env.DEFAULT_ORG_ID ?? 1);
+  const apiSettings = JSON.parse(
+    readFileSync(new URL('../../backend/AiReceptionist.Api/appsettings.Local.json', import.meta.url), 'utf8').replace(/^﻿/, ''),
+  );
+  const created = await fetch(`${apiBase}/api/v1/voice/test-session/${orgId}`, {
+    method: 'POST',
+    headers: { 'X-Platform-Key': apiSettings.Platform.AdminKey },
+  });
+  if (!created.ok) throw new Error(`test-session failed: ${created.status} ${await created.text()}`);
+  return ((await created.json()) as { data: { url: string; token: string; room: string } }).data;
+}
+
+async function phoneSession(dialed: string, caller: string): Promise<{ url: string; token: string; room: string }> {
+  const room = `call-test-${Date.now()}`;
+  const token = new AccessToken(process.env.LIVEKIT_API_KEY, process.env.LIVEKIT_API_SECRET, {
+    identity: `phone-${Date.now()}`,
+    name: 'Phone test caller',
+    ttl: '10m',
+    attributes: { 'sip.trunkPhoneNumber': dialed, 'sip.phoneNumber': caller },
+  });
+  token.addGrant({ room, roomJoin: true, canPublish: true, canSubscribe: true, canPublishData: true });
+  token.roomConfig = new RoomConfiguration({
+    agents: [new RoomAgentDispatch({ agentName: process.env.AGENT_NAME || 'frontly-receptionist' })],
+  });
+  return { url: process.env.LIVEKIT_URL!, token: await token.toJwt(), room };
+}
+
+const data = phoneArg >= 0
+  ? await phoneSession(process.argv[phoneArg + 1]!, process.argv[phoneArg + 2] ?? '+15550101010')
+  : await testSession();
 console.log(`room ${data.room}`);
 
 const room = new Room();

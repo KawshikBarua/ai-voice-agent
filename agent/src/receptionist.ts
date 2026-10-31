@@ -50,7 +50,14 @@ export function createStageAgent(config: AgentConfig, stageName: string, control
   ];
 
   return voice.Agent.create({
-    instructions: [config.generalPrompt, stage.prompt, `It is now ${config.localTime}.`].join('\n\n'),
+    instructions: [
+      config.generalPrompt,
+      stage.prompt,
+      `It is now ${config.localTime}.`,
+      // Said here as well as in end_call's description: from the description alone the model
+      // sometimes says goodbye and leaves the line open.
+      'When the caller has nothing more and you say goodbye, call end_call in that same turn.',
+    ].join('\n\n'),
     tools,
     chatCtx: history,
     onEnter: history

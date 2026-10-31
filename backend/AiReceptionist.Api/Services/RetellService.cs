@@ -186,15 +186,7 @@ public class RetellService : IRetellService
     /// would move all of them on the first run of a build nobody had tried on a real call yet.
     /// Read on each sync, so a tenant can be moved — or moved back — without a restart.
     /// </summary>
-    private bool UsesConversationFlow(int orgId)
-    {
-        var setting = _config["Retell:ConversationFlowOrgs"]?.Trim();
-        if (string.IsNullOrEmpty(setting)) return false;
-        if (setting == "*") return true;
-
-        return setting.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Any(part => int.TryParse(part, out var id) && id == orgId);
-    }
+    private bool UsesConversationFlow(int orgId) => OrgList.Contains(_config["Retell:ConversationFlowOrgs"], orgId);
 
     public async Task<bool> IsConfiguredAsync()
     {
@@ -394,6 +386,9 @@ public class RetellService : IRetellService
             //    Unless the operator has restricted this tenant. Syncs are triggered by ordinary
             //    tenant edits (a knowledge base change queues one), so binding here would quietly
             //    put a restricted customer's calls back on within minutes of them being stopped.
+            //
+            //    Nor when the LiveKit agent answers this tenant's calls: the number is routed to
+            //    LiveKit at the carrier, and claiming it here would put Retell in the way again.
             string? phoneWarning;
             if (org.AgentRestricted)
             {
@@ -401,6 +396,12 @@ public class RetellService : IRetellService
                 _logger.LogInformation(
                     "Skipped phone binding for org {OrgId}: the agent is restricted by the platform operator.",
                     orgId);
+            }
+            else if (OrgList.AnsweredByLiveKit(_config, orgId))
+            {
+                phoneWarning = null;
+                _logger.LogInformation(
+                    "Skipped Retell phone binding for org {OrgId}: its calls are answered by the LiveKit agent.", orgId);
             }
             else
             {
@@ -630,6 +631,11 @@ public class RetellService : IRetellService
         var number = PhoneUtil.ToE164(agent.RetellPhoneNumber);
         if (number is null)
             return null;   // web-test-call only, or a number attached by hand in the dashboard
+
+        // The number rings the LiveKit agent, not Retell's, and that agent refuses an account that
+        // is not entitled when the call starts, so there is no Retell routing to change.
+        if (OrgList.AnsweredByLiveKit(_config, orgId))
+            return null;
 
         await LoadConnectionAsync();
         if (string.IsNullOrWhiteSpace(_apiKey))

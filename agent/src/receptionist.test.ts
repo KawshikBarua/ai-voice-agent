@@ -67,9 +67,11 @@ test('each stage offers the general tools, its own, and one handoff per edge', (
   }
 });
 
-test('instructions are the general prompt, then the stage prompt, then the time', () => {
+test('instructions are the general prompt, then the stage prompt, the time, and how to end the call', () => {
   const agent = createStageAgent(config, 'scheduling', controls);
-  assert.equal(agent.instructions, `GENERAL\n\nSCHEDULING\n\nIt is now ${config.localTime}.`);
+  assert.equal(agent.instructions,
+    `GENERAL\n\nSCHEDULING\n\nIt is now ${config.localTime}.\n\n` +
+    'When the caller has nothing more and you say goodbye, call end_call in that same turn.');
 });
 
 test('a stage the config does not have is an error rather than an agent with no prompt', () => {
