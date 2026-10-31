@@ -101,6 +101,24 @@ It prints each account's email and password when it creates them. The businesses
 [`TenantSeeder.cs`](backend/AiReceptionist.Api/Data/TenantSeeder.cs) — change the passwords there,
 or in Settings afterwards, before anyone real uses them.
 
+## Hosted test copy (MonsterASP free plan)
+
+The free plan is one website and one SQL Server database, so the tenant API serves the built
+frontend from its own `wwwroot`. The super admin console and the landing page are not deployed.
+
+1. In the MonsterASP control panel, create a website and an MSSQL database. Under the site's
+   **Deploy** tab, enable **WebDeploy** and download the publish profile into `deploy/monsterasp/`.
+2. Run `deploy/monsterasp/deploy.ps1` once. It creates `deploy/monsterasp/appsettings.Local.json`
+   with generated secrets and demo-account passwords. Fill in the database's **local** connection
+   string and the site's address.
+3. Run it again to build and upload. `-PackageOnly` builds without uploading.
+
+Profiles, the hosted settings and the build output are all git-ignored. Your own
+`appsettings.Local.json` is never published. The hosted copy starts with no Retell or Stripe key,
+so it cannot touch your live agents until you add one on purpose. HTTPS on the free plan needs a
+support ticket; until then the browser falls back to plain JSON (WebCrypto needs a secure origin)
+and browser notifications are unavailable.
+
 ## What's implemented
 
 | SRS section | Status |

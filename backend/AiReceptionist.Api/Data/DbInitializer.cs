@@ -8,11 +8,14 @@ public static class DbInitializer
 {
     public static void Initialize(IConfiguration configuration, ILogger logger)
     {
-        var masterCs = configuration.GetConnectionString("Master")!;
+        var masterCs = configuration.GetConnectionString("Master");
         var aidbCs = configuration.GetConnectionString("AiDB")!;
 
-        using (var master = new SqlConnection(masterCs))
+        // Shared hosts hand out one pre-made database under a name of their choosing and no right
+        // to create another, so an empty Master string means "AiDB already exists — use it".
+        if (!string.IsNullOrWhiteSpace(masterCs))
         {
+            using var master = new SqlConnection(masterCs);
             master.Execute("IF DB_ID('AiDB') IS NULL CREATE DATABASE AiDB;");
         }
 
@@ -34,7 +37,7 @@ public static class DbInitializer
         var orgCount = db.ExecuteScalar<int>("SELECT COUNT(*) FROM Organizations");
         if (orgCount == 0)
         {
-            Seed(db);
+            Seed(db, SeedPassword(configuration, "Seed:AdminPassword", "Admin123!"));
             logger.LogInformation("AiDB seeded with demo organization.");
         }
 
@@ -65,7 +68,8 @@ public static class DbInitializer
         var firstOrgId = db.ExecuteScalar<int?>("SELECT TOP 1 Id FROM Organizations ORDER BY Id");
         if (superAdmins == 0 && firstOrgId.HasValue)
         {
-            var superHash = BCrypt.Net.BCrypt.HashPassword("Super123!");
+            var superHash = BCrypt.Net.BCrypt.HashPassword(
+                SeedPassword(configuration, "Seed:SuperAdminPassword", "Super123!"));
             db.Execute(@"
                 INSERT INTO Users (OrganizationId, FullName, Email, PasswordHash, Role, EmailVerified)
                 VALUES (@orgId, 'Platform Admin', 'superadmin@demo.com', @superHash, 'SuperAdmin', 1);",
@@ -76,7 +80,13 @@ public static class DbInitializer
         logger.LogInformation("AiDB is ready.");
     }
 
-    private static void Seed(SqlConnection db)
+    /// <summary>The demo accounts' passwords are in this repository, which is fine on localhost and
+    /// an open door on any public URL — the SuperAdmin one can read and replace the Retell key. A
+    /// hosted copy sets its own; everywhere else keeps the documented defaults.</summary>
+    private static string SeedPassword(IConfiguration configuration, string key, string fallback) =>
+        configuration[key] is { Length: > 0 } configured ? configured : fallback;
+
+    private static void Seed(SqlConnection db, string adminPassword)
     {
         var orgId = db.ExecuteScalar<int>(@"
             INSERT INTO Organizations (Name, Industry, Address, Phone, Email, Currency, Timezone, BusinessHoursJson, ProductsEnabled, OnboardingCompleted)
@@ -85,7 +95,7 @@ public static class DbInitializer
                     'hello@democlinic.com', 'USD', 'America/New_York',
                     '{""mon-fri"":""09:00-17:00"",""sat"":""10:00-14:00"",""sun"":""closed""}', 1, 1);");
 
-        var hash = BCrypt.Net.BCrypt.HashPassword("Admin123!");
+        var hash = BCrypt.Net.BCrypt.HashPassword(adminPassword);
         db.Execute(@"
             INSERT INTO Users (OrganizationId, FullName, Email, PasswordHash, Role, EmailVerified)
             VALUES (@orgId, 'Victoria Adams', 'admin@demo.com', @hash, 'OrgAdmin', 1);",

@@ -42,6 +42,17 @@
       "port": 5400
     },
     {
+      "name": "deploy-package",
+      "runtimeExecutable": "dotnet",
+      "runtimeArgs": [
+        "AiReceptionist.Api.dll",
+        "--urls",
+        "http://localhost:5291"
+      ],
+      "cwd": "deploy/monsterasp/.publish",
+      "port": 5291
+    },
+    {
       "name": "landing-preview",
       "runtimeExecutable": "npm",
       "runtimeArgs": [

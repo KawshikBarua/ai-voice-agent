@@ -15,6 +15,9 @@ dist/
 !*.env.example
 appsettings.Local.json
 appsettings.*.Local.json
+# Web Deploy profiles carry the hosting password in plain text.
+*.[Pp]ublish[Ss]ettings
+deploy/monsterasp/.publish/
 
 # IDE
 .vs/

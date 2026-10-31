@@ -33,4 +33,10 @@
     <Compile Include="..\Shared\RetellVoices.cs" Link="Data\RetellVoices.cs" />
   </ItemGroup>
 
+  <!-- The developer's own secrets (live Retell key and all) must never ride along in a publish.
+       A hosted copy brings its own appsettings.Local.json — see deploy/monsterasp. -->
+  <ItemGroup>
+    <Content Update="appsettings.Local.json" CopyToPublishDirectory="Never" />
+  </ItemGroup>
+
 </Project>

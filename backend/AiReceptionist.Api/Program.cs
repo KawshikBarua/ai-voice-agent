@@ -376,6 +376,18 @@ else
 }
 
 app.UseResponseCompression();
+
+// A single-site deploy (deploy/monsterasp) ships the built frontend in wwwroot, so the SPA and
+// /api share one origin and the client's relative /api/v1 base needs no proxy. Locally there is no
+// wwwroot and the Vite dev server keeps serving the UI. Static files answer before CORS and payload
+// encryption so neither ever sees an asset request.
+var servesSpa = app.Environment.WebRootFileProvider.GetFileInfo("index.html").Exists;
+if (servesSpa)
+{
+    app.UseDefaultFiles();
+    app.UseStaticFiles();
+}
+
 app.UseCors("Frontend");
 
 // Payload encryption sits inside compression (so what goes on the wire is the compressed form
@@ -391,6 +403,18 @@ app.UseAuthentication();
 app.UseAuthorization();
 app.MapControllers();
 app.MapHealthChecks("/health");
+
+if (servesSpa)
+{
+    // Client-side routes (/calls, /settings/...) load the SPA shell. An unknown /api path stays a
+    // 404: handing the client an HTML page where it expects JSON turns a typo into a parse error.
+    app.MapFallback("/api/{**rest}", context =>
+    {
+        context.Response.StatusCode = StatusCodes.Status404NotFound;
+        return Task.CompletedTask;
+    });
+    app.MapFallbackToFile("index.html");
+}
 
 app.Run();
 

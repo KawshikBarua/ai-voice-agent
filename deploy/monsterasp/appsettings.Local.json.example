@@ -1,0 +1,34 @@
+{
+  "_": "Settings for the hosted test copy on MonsterASP. deploy.ps1 creates appsettings.Local.json next to this file on first run (git-ignored, secrets generated) and ships it in place of your development one, which is never published. Fill in the two PASTE_ values yourself.",
+  "ConnectionStrings": {
+    "_AiDB": "Control Panel -> Databases -> your database -> connection string. Use the LOCAL one: the site and the database talk inside MonsterASP's network, and the remote one needs remote access switched on. If it has neither Encrypt=False nor TrustServerCertificate=True, append TrustServerCertificate=True; — SqlClient encrypts by default and rejects a certificate it cannot verify.",
+    "AiDB": "PASTE_LOCAL_CONNECTION_STRING",
+    "_Master": "Empty on purpose: the host's database already exists and the app is not allowed to create one.",
+    "Master": ""
+  },
+  "Cors": {
+    "_AllowedOrigins": "Your site's address, e.g. http://yoursite.runasp.net. The SPA is served from the same origin, so this is only read as Stripe's default return URL.",
+    "AllowedOrigins": [ "PASTE_SITE_URL" ]
+  },
+  "Jwt": {
+    "Secret": "__JWT_SECRET__"
+  },
+  "Platform": {
+    "AdminKey": "__ADMIN_KEY__"
+  },
+  "Seed": {
+    "_": "Passwords for the seeded demo accounts admin@demo.com and superadmin@demo.com. Only read when the empty database is first seeded — changing them afterwards does nothing.",
+    "AdminPassword": "__ADMIN_PASSWORD__",
+    "SuperAdminPassword": "__SUPERADMIN_PASSWORD__"
+  },
+  "Retell": {
+    "_": "Empty on purpose. With a key, every start of this copy syncs its agents to Retell and points their webhooks here, away from your local copy. Add one deliberately — ideally from a separate Retell workspace — once the site works.",
+    "ApiKey": "",
+    "WebhookBaseUrl": ""
+  },
+  "Stripe": {
+    "_": "Test-mode keys only (sk_test_...), if any.",
+    "SecretKey": "",
+    "WebhookSecret": ""
+  }
+}
