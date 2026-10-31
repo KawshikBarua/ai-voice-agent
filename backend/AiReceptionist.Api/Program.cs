@@ -297,6 +297,8 @@ foreach (var (key, label) in new[]
     ("Push:PrivateKey", "web push (VAPID) private key"),
     ("Stripe:SecretKey", "Stripe secret key"),
     ("Stripe:WebhookSecret", "Stripe webhook signing secret"),
+    ("LiveKit:ApiSecret", "LiveKit API secret"),
+    ("VoiceAgent:Secret", "voice agent shared secret"),
 })
 {
     foreach (var file in TrackedConfigFilesFor(app.Configuration, key))

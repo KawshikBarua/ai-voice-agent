@@ -22,13 +22,15 @@ namespace AiReceptionist.Api.Middleware;
 /// </summary>
 public class PayloadEncryptionMiddleware
 {
-    /// <summary>Callers that are not the web app. Retell signs the raw body, the super admin
-    /// console authenticates with a shared key, and the handshake itself has to be readable.</summary>
+    /// <summary>Callers that are not the web app. Retell signs the raw body, the LiveKit voice agent
+    /// and the super admin console authenticate with shared keys, and the handshake itself has to be
+    /// readable.</summary>
     private static readonly string[] ExemptPrefixes =
     [
         "/api/v1/crypto",
         "/api/v1/webhooks",
         "/api/v1/ai/tools",
+        "/api/v1/voice",
         "/api/v1/platform",
         "/health",
         "/swagger",

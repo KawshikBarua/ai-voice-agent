@@ -1,0 +1,98 @@
+// The receptionist as LiveKit agents: one agent per stage of the call (triage, scheduling, booking,
+// an existing booking), each with the tenant's prompt for that stage and only the tools it needs.
+// Moving between stages is a handoff the model makes by calling a go_to_<stage> tool, worded with
+// the same conditions as the stage edges Retell's agents use — both come from the API's
+// CallFlowBuilder.
+
+import { llm, voice } from '@livekit/agents';
+import { type AgentConfig, type CallInfo, type ToolConfig, callTool } from './frontly.ts';
+
+/** How a stage agent reaches beyond the conversation: the call it is on, and hanging up or
+ * transferring it. */
+export interface CallControls {
+  call: CallInfo;
+  /** Hangs up once the agent has finished what it is saying. */
+  endCall(): void;
+  /** Hands the caller to a person; resolves to what the model should be told. */
+  transfer(to: string): Promise<string>;
+}
+
+/**
+ * The agent for one stage of the call. The tenant's general prompt applies in every stage, with the
+ * stage's own prompt after it, as Retell's general prompt and state prompts do.
+ *
+ * `history` is the conversation so far, carried across a handoff so the new stage knows what the
+ * caller already said; it then answers the request that moved the call along. The first stage
+ * starts without it and waits for the caller instead.
+ */
+export function createStageAgent(config: AgentConfig, stageName: string, controls: CallControls,
+  history?: llm.ChatContext): voice.Agent {
+  const stage = config.stages.find((s) => s.name === stageName);
+  if (!stage) throw new Error(`The call config has no stage named '${stageName}'.`);
+
+  const tools = [
+    ...[...config.generalTools, ...stage.tools].map((tool) => functionTool(tool, controls)),
+    ...stage.edges.map((edge) =>
+      llm.tool({
+        name: `go_to_${edge.to}`,
+        description: edge.when,
+        execute: async (_args, { ctx }) =>
+          llm.handoff({
+            agent: createStageAgent(config, edge.to, controls,
+              ctx.session.currentAgent.chatCtx.copy({ excludeInstructions: true })),
+            returns: `Moved on to ${edge.to.replaceAll('_', ' ')}.`,
+          }),
+      }),
+    ),
+  ];
+
+  return voice.Agent.create({
+    instructions: [config.generalPrompt, stage.prompt, `It is now ${config.localTime}.`].join('\n\n'),
+    tools,
+    chatCtx: history,
+    onEnter: history
+      ? (ctx) => {
+          ctx.session.generateReply();
+        }
+      : undefined,
+  });
+}
+
+function functionTool(tool: ToolConfig, controls: CallControls) {
+  switch (tool.kind) {
+    case 'custom':
+      return llm.tool({
+        name: tool.name,
+        description: tool.description,
+        parameters: tool.parameters ?? undefined,
+        execute: async (args) => {
+          try {
+            return await callTool(controls.call, tool.name, args);
+          } catch (error) {
+            console.error(error);
+            // Read by the model, which then tells the caller in its own words.
+            throw new llm.ToolError(
+              'That system is not answering right now. Apologise, and offer to take a message so someone can follow up.',
+            );
+          }
+        },
+      });
+
+    case 'end_call':
+      return llm.tool({
+        name: tool.name,
+        description: tool.description,
+        execute: async () => {
+          controls.endCall();
+          return 'Say a short goodbye now. The call ends as soon as you finish speaking.';
+        },
+      });
+
+    case 'transfer_call':
+      return llm.tool({
+        name: tool.name,
+        description: tool.description,
+        execute: async () => controls.transfer(tool.transferTo ?? ''),
+      });
+  }
+}

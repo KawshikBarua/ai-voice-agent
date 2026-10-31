@@ -1,0 +1,162 @@
+using System.Text.Json;
+using AiReceptionist.Api.Common;
+using AiReceptionist.Api.Data.Repositories;
+using AiReceptionist.Api.Services;
+using AiReceptionist.Shared;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+
+namespace AiReceptionist.Api.Controllers;
+
+/// <summary>
+/// The API side of the LiveKit voice agent (the Node worker in /agent).
+///
+/// Nothing is pushed to LiveKit ahead of a call the way Retell's LLM and agent are synced. The agent
+/// asks for the tenant's whole call — prompt, stages, tools, voice, greeting, and whether it may answer
+/// at all — when a call starts, so an edit in the dashboard is live on the very next call and there is
+/// no remote copy to drift. Its tools then call back into <see cref="AiToolsController"/>, the same
+/// endpoints Retell uses.
+/// </summary>
+[ApiController]
+[Route("api/v1/voice")]
+[AllowAnonymous]
+public class VoiceAgentController : ControllerBase
+{
+    /// <summary>The Deepgram Aura-2 voice each platform voice is answered in, until tenants pick from
+    /// LiveKit's own voices. Closest match by gender and register.</summary>
+    private static readonly Dictionary<string, string> AuraVoices = new(StringComparer.OrdinalIgnoreCase)
+    {
+        [RetellVoices.Grace.Id] = "athena",
+        [RetellVoices.Ashley.Id] = "thalia",
+        [RetellVoices.Chloe.Id] = "andromeda",
+        [RetellVoices.Nico.Id] = "odysseus",
+    };
+
+    private readonly ISettingsRepository _settings;
+    private readonly IPromptBuilderService _prompts;
+    private readonly IBusinessLocationRepository _locations;
+    private readonly ICallEntitlementService _entitlement;
+    private readonly IConfiguration _config;
+    private readonly ILogger<VoiceAgentController> _logger;
+
+    public VoiceAgentController(ISettingsRepository settings, IPromptBuilderService prompts,
+        IBusinessLocationRepository locations, ICallEntitlementService entitlement, IConfiguration config,
+        ILogger<VoiceAgentController> logger)
+    {
+        _settings = settings;
+        _prompts = prompts;
+        _locations = locations;
+        _entitlement = entitlement;
+        _config = config;
+        _logger = logger;
+    }
+
+    /// <summary>
+    /// Everything the agent needs to answer one call for this organization. Built from the same
+    /// <see cref="CallFlowBuilder"/> that Retell's agents are built from, so both platforms run the
+    /// same stages, tools and wording while tenants move across.
+    ///
+    /// Answers for an organization that is not entitled to calls too, with <c>allowed</c> false: the
+    /// agent then says the refusal and hangs up, instead of failing in a way the caller hears as
+    /// dead air.
+    /// </summary>
+    [HttpGet("agent/{orgId:int}/config")]
+    [VoiceAgentKey]
+    public async Task<IActionResult> GetAgentConfig(int orgId)
+    {
+        var org = await _settings.GetOrganizationAsync(orgId);
+        if (org is null) return NotFound(new { error = "Unknown organization." });
+
+        var agent = await _settings.GetAgentConfigAsync(orgId) ?? new Domain.AgentConfig { OrganizationId = orgId };
+        var entitlement = await _entitlement.EvaluateAsync(orgId);
+        if (!entitlement.IsAllowed)
+            _logger.LogWarning("Voice agent config for organization {OrgId} says refuse: {Reason}.",
+                orgId, entitlement.Explain());
+
+        var prompt = await _prompts.BuildAgentPromptAsync(orgId);
+        var hasServiceArea = (await _locations.ListActiveAsync(orgId)).Count > 0;
+        var flow = CallFlowBuilder.Build(IndustryTemplates.Resolve(org.Industry), hasServiceArea,
+            agent.TransferNumber, prompt);
+        var tz = TenantTime.Resolve(org.Timezone);
+
+        return Ok(new
+        {
+            organizationId = org.Id,
+            organizationName = org.Name,
+            timezone = org.Timezone,
+            localTime = $"{TenantTime.Describe(TenantTime.NowLocal(tz))} ({org.Timezone})",
+            allowed = entitlement.IsAllowed,
+            // Worded for the model, not read out: it apologises in its own words and ends the call.
+            refusalInstructions = entitlement.IsAllowed ? null : CallEntitlement.SpokenRefusal,
+            greeting = string.IsNullOrWhiteSpace(agent.Greeting) ? GreetingBuilder.For(org.Name) : agent.Greeting,
+            language = string.IsNullOrWhiteSpace(agent.Language) ? "en-US" : agent.Language,
+            models = new
+            {
+                stt = _config["LiveKit:Stt"] ?? "deepgram/nova-3",
+                llm = _config["LiveKit:Llm"] ?? "google/gemini-3-flash-preview",
+                tts = _config["LiveKit:Tts"] ?? "deepgram/aura-2",
+                voice = AuraVoices.GetValueOrDefault(RetellVoices.Resolve(agent.Voice), "athena"),
+            },
+            generalPrompt = prompt.General,
+            startStage = AgentStates.Triage,
+            generalTools = flow.GeneralTools.Select(Tool),
+            stages = flow.Stages.Select(s => new
+            {
+                name = s.Name,
+                prompt = s.Prompt,
+                tools = s.Tools.Select(Tool),
+                edges = s.Edges.Select(e => new { to = e.To, when = e.When }),
+            }),
+        });
+
+        static object Tool(CallTool tool) => new
+        {
+            kind = tool.Kind switch
+            {
+                CallToolKind.Custom => "custom",
+                CallToolKind.EndCall => "end_call",
+                CallToolKind.TransferCall => "transfer_call",
+                _ => throw new InvalidOperationException($"No agent kind for a {tool.Kind} tool."),
+            },
+            name = tool.Name,
+            description = tool.Description,
+            parameters = tool.Parameters,
+            whileWaiting = tool.WhileWaiting,
+            transferTo = tool.TransferTo,
+        };
+    }
+
+    /// <summary>
+    /// A browser test call to this organization's LiveKit agent: a token for a fresh room that has
+    /// LiveKit dispatch the agent into it, and a link that joins the room from LiveKit Meet with a
+    /// microphone. Platform-only, because the call books and reads real data for the tenant.
+    /// </summary>
+    [HttpPost("test-session/{orgId:int}")]
+    [PlatformKey]
+    public async Task<IActionResult> CreateTestSession(int orgId)
+    {
+        var url = _config["LiveKit:Url"];
+        var apiKey = _config["LiveKit:ApiKey"];
+        var apiSecret = _config["LiveKit:ApiSecret"];
+        if (string.IsNullOrWhiteSpace(url) || string.IsNullOrWhiteSpace(apiKey) || string.IsNullOrWhiteSpace(apiSecret))
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, ApiResponse<object>.Fail(
+                "LiveKit is not configured. Set LiveKit:Url, LiveKit:ApiKey and LiveKit:ApiSecret in appsettings.Local.json."));
+
+        if (await _settings.GetOrganizationAsync(orgId) is null)
+            return NotFound(ApiResponse<object>.Fail("Organization not found."));
+
+        var room = $"test-org{orgId}-{Guid.NewGuid():N}"[..24];
+        var token = LiveKitToken.ForRoomWithAgent(apiKey, apiSecret, room, identity: $"tester-{room}",
+            displayName: "Test caller", lifetime: TimeSpan.FromMinutes(30),
+            agentName: _config["LiveKit:AgentName"] ?? "frontly-receptionist",
+            agentMetadata: JsonSerializer.Serialize(new { orgId }));
+
+        return Ok(ApiResponse<object>.Ok(new
+        {
+            url,
+            room,
+            token,
+            joinUrl = $"https://meet.livekit.io/custom?liveKitUrl={Uri.EscapeDataString(url)}&token={Uri.EscapeDataString(token)}",
+        }, "Test session created. The link is good for 30 minutes."));
+    }
+}

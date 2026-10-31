@@ -1,0 +1,100 @@
+// The Frontly API as the agent sees it: a tenant's whole call when one starts
+// (GET /api/v1/voice/agent/{orgId}/config), and the tool endpoints Retell's agents use too
+// (POST /api/v1/ai/tools/{orgId}/{name}). Both are authenticated with X-Agent-Key.
+
+import type { JSONSchema7 } from 'json-schema';
+
+export type ToolKind = 'custom' | 'end_call' | 'transfer_call';
+
+export interface ToolConfig {
+  kind: ToolKind;
+  name: string;
+  description: string;
+  /** JSON Schema for a custom tool's arguments. */
+  parameters?: JSONSchema7 | null;
+  /** How to fill the silence while a slow tool runs. Not used yet. */
+  whileWaiting?: string | null;
+  /** The E.164 number a transfer_call tool hands the caller to. */
+  transferTo?: string | null;
+}
+
+export interface StageConfig {
+  name: string;
+  prompt: string;
+  /** Only what this stage needs, on top of the general tools. */
+  tools: ToolConfig[];
+  /** The stages this one may hand over to, and when. */
+  edges: { to: string; when: string }[];
+}
+
+export interface AgentConfig {
+  organizationId: number;
+  organizationName: string;
+  timezone: string;
+  /** The tenant's local date and time as the call starts, already worded for the model. */
+  localTime: string;
+  /** False when the account may not take calls (unpaid, suspended, stopped). */
+  allowed: boolean;
+  /** When not allowed: what the model should do instead, worded for it rather than the caller. */
+  refusalInstructions: string | null;
+  /** Said word for word as the call opens. */
+  greeting: string;
+  language: string;
+  /** LiveKit Inference model ids, and the text-to-speech voice. */
+  models: { stt: string; llm: string; tts: string; voice: string };
+  generalPrompt: string;
+  startStage: string;
+  generalTools: ToolConfig[];
+  stages: StageConfig[];
+}
+
+/** The call, as the tool endpoints need it. The numbers come from the phone network, never from
+ * the model, and are absent on a web call. */
+export interface CallInfo {
+  orgId: number;
+  callId: string;
+  fromNumber?: string;
+  toNumber?: string;
+}
+
+function setting(name: string): string {
+  const value = process.env[name];
+  if (!value) throw new Error(`${name} is not set. Copy .env.example to .env.local and fill it in.`);
+  return value;
+}
+
+const apiBase = () => setting('FRONTLY_API_BASE_URL').replace(/\/+$/, '');
+
+export async function fetchAgentConfig(orgId: number): Promise<AgentConfig> {
+  const response = await fetch(`${apiBase()}/api/v1/voice/agent/${orgId}/config`, {
+    headers: { 'X-Agent-Key': setting('FRONTLY_AGENT_KEY') },
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!response.ok)
+    throw new Error(`The Frontly API refused the call config for organization ${orgId}: ` +
+      `${response.status} ${await response.text()}`);
+  return (await response.json()) as AgentConfig;
+}
+
+/**
+ * Runs a custom tool on the Frontly API and returns its reply for the model to read. A 403 is the
+ * account's refusal, worded for the model to act on, so it is returned like any other answer;
+ * anything else that is not a success throws.
+ */
+export async function callTool(call: CallInfo, name: string, args: unknown): Promise<string> {
+  const response = await fetch(`${apiBase()}/api/v1/ai/tools/${call.orgId}/${encodeURIComponent(name)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Agent-Key': setting('FRONTLY_AGENT_KEY') },
+    // The shape Retell sends, so the same endpoints serve both platforms unchanged.
+    body: JSON.stringify({
+      name,
+      args: args ?? {},
+      call: { call_id: call.callId, from_number: call.fromNumber, to_number: call.toNumber },
+    }),
+    signal: AbortSignal.timeout(20_000),
+  });
+
+  const body = await response.text();
+  if (response.ok || response.status === 403) return body;
+  throw new Error(`Tool ${name} failed for organization ${call.orgId}: ${response.status} ${body}`);
+}

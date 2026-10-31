@@ -1,0 +1,131 @@
+// Frontly's AI receptionist on LiveKit. LiveKit dispatches this agent into a room for each call; it
+// asks the Frontly API for that tenant's call (prompt, stages, tools, voice, greeting) and answers
+// it. Nothing about a tenant lives here, so a change in the dashboard is live on the next call.
+
+import { type JobContext, ServerOptions, cli, defineAgent, inference, voice } from '@livekit/agents';
+import { EnhancerModel, audioEnhancement } from '@livekit/plugins-ai-coustics';
+import { ParticipantKind } from '@livekit/rtc-node';
+import dotenv from 'dotenv';
+import { SipClient } from 'livekit-server-sdk';
+import { fileURLToPath } from 'node:url';
+import { type CallInfo, fetchAgentConfig } from './frontly.ts';
+import { type CallControls, createStageAgent } from './receptionist.ts';
+
+dotenv.config({ path: '.env.local', quiet: true });
+
+// The model ids come from the API at run time; the SDK types them as the closed lists it knows.
+type SttModel = NonNullable<ConstructorParameters<typeof inference.STT>[0]>['model'];
+type SttLanguage = NonNullable<ConstructorParameters<typeof inference.STT>[0]>['language'];
+type LlmModel = ConstructorParameters<typeof inference.LLM>[0]['model'];
+type TtsModel = ConstructorParameters<typeof inference.TTS>[0]['model'];
+
+export default defineAgent({
+  entry: async (ctx: JobContext) => {
+    const orgId = organizationFor(ctx.job.metadata);
+    const config = await fetchAgentConfig(orgId);
+    const call: CallInfo = { orgId, callId: ctx.job.room?.name || ctx.job.id };
+    const language = config.language.split('-')[0]!.toLowerCase();
+
+    const session = new voice.AgentSession({
+      stt: new inference.STT({ model: config.models.stt as SttModel, language: language as SttLanguage }),
+      llm: new inference.LLM({ model: config.models.llm as LlmModel }),
+      tts: new inference.TTS({ model: config.models.tts as TtsModel, voice: config.models.voice, language }),
+      turnHandling: {
+        turnDetection: new inference.TurnDetector(),
+        preemptiveGeneration: { enabled: true },
+      },
+    });
+
+    await session.start({
+      agent: config.allowed
+        ? createStageAgent(config, config.startStage, callControls(ctx, session, call))
+        : voice.Agent.create({ instructions: config.generalPrompt }),
+      room: ctx.room,
+      inputOptions: {
+        // Works on phone audio as well as a browser's microphone.
+        noiseCancellation: audioEnhancement({ model: EnhancerModel.QuailVfS }),
+      },
+    });
+    await ctx.connect();
+
+    const caller = await ctx.waitForParticipant();
+    call.fromNumber = caller.attributes['sip.phoneNumber'] || undefined;
+    call.toNumber = caller.attributes['sip.trunkPhoneNumber'] || undefined;
+
+    if (!config.allowed) {
+      // The account may not take calls. The model apologises in its own words, then the call ends.
+      await session
+        .generateReply({ instructions: config.refusalInstructions ?? undefined, allowInterruptions: false })
+        .waitForPlayout();
+      await ctx.deleteRoom();
+      return;
+    }
+
+    // Word for word, exactly as the tenant wrote it — never paraphrased by the model.
+    session.say(config.greeting);
+  },
+});
+
+/** The organization this call is for: the room's dispatch metadata ({"orgId": n}), or
+ * DEFAULT_ORG_ID for a room opened by hand while developing. */
+function organizationFor(metadata: string | undefined): number {
+  try {
+    const orgId = Number(JSON.parse(metadata || '{}').orgId);
+    if (Number.isInteger(orgId) && orgId > 0) return orgId;
+  } catch {
+    // Not JSON; fall through to the default.
+  }
+  const fallback = Number(process.env.DEFAULT_ORG_ID);
+  if (Number.isInteger(fallback) && fallback > 0) return fallback;
+  throw new Error('This room names no organization: dispatch it with {"orgId": n} metadata, or set DEFAULT_ORG_ID.');
+}
+
+function callControls(ctx: JobContext, session: voice.AgentSession, call: CallInfo): CallControls {
+  let ending = false;
+  let hungUp = false;
+  const hangUp = () => {
+    if (hungUp) return;
+    hungUp = true;
+    // Deleting the room ends the call for everyone in it, a phone caller included.
+    ctx.deleteRoom().catch((error) => console.error('Could not hang up', error));
+  };
+
+  return {
+    call,
+
+    endCall() {
+      if (ending) return;
+      ending = true;
+      // The goodbye is the model's reply after end_call returns, so hang up when the agent stops
+      // speaking — or after a few seconds if it says nothing more.
+      session.on(voice.AgentSessionEventTypes.AgentStateChanged, (event) => {
+        if (event.oldState === 'speaking' && event.newState === 'listening') hangUp();
+      });
+      setTimeout(hangUp, 10_000);
+    },
+
+    async transfer(to) {
+      const phoneCaller = [...ctx.room.remoteParticipants.values()].find((p) => p.kind === ParticipantKind.SIP);
+      if (!phoneCaller)
+        return 'This is not a phone call, so it cannot be transferred. Offer to take a message so a colleague can call them back.';
+      if (!to) return 'There is no number to transfer to. Offer to take a message instead.';
+
+      const sip = new SipClient(
+        process.env.LIVEKIT_URL!.replace(/^ws/, 'http'),
+        process.env.LIVEKIT_API_KEY,
+        process.env.LIVEKIT_API_SECRET,
+      );
+      await sip.transferSipParticipant(ctx.room.name!, phoneCaller.identity, `tel:${to}`);
+      return 'The caller has been transferred.';
+    },
+  };
+}
+
+cli.runApp(
+  new ServerOptions({
+    agent: fileURLToPath(import.meta.url),
+    // Explicit dispatch: the agent joins only the rooms it is sent to, by a test-session token now
+    // and by the phone numbers' dispatch rule later.
+    agentName: process.env.AGENT_NAME || 'frontly-receptionist',
+  }),
+);

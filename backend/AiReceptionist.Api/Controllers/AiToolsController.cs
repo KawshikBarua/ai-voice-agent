@@ -9,9 +9,10 @@ using Microsoft.AspNetCore.Mvc;
 namespace AiReceptionist.Api.Controllers;
 
 /// <summary>
-/// Custom-function endpoints invoked by the Retell agent DURING live calls (SRS §15, §19).
-/// Retell POSTs {call, name, args}; the JSON we return is read by the LLM and spoken to the caller.
-/// Authenticated via Retell's X-Retell-Signature (HMAC of the raw body with the API key).
+/// Custom-function endpoints invoked by the voice agent DURING live calls (SRS §15, §19) — Retell's,
+/// or the LiveKit agent in /agent, which sends the same {call, name, args} shape. The JSON we return
+/// is read by the LLM and spoken to the caller. Authenticated by the LiveKit agent's X-Agent-Key, or
+/// Retell's ?k= token / X-Retell-Signature.
 /// All times spoken to callers are in the tenant's timezone; storage is UTC.
 /// </summary>
 [ApiController]
@@ -31,14 +32,16 @@ public class AiToolsController : ControllerBase
     private readonly IServiceAreaService _serviceArea;
     private readonly IKnowledgeLookupService _lookup;
     private readonly IHostEnvironment _env;
+    private readonly IConfiguration _config;
     private readonly ILogger<AiToolsController> _logger;
 
     public AiToolsController(IAiToolsRepository ai, ICustomerRepository customers,
         IAppointmentRepository appointments, IEmployeeRepository employees,
         INotificationService notifications, ISettingsRepository settings, IHolidayRepository holidays,
         IRetellConnectionRepository connection, ICallEntitlementService entitlement, IServiceAreaService serviceArea,
-        IKnowledgeLookupService lookup, IHostEnvironment env, ILogger<AiToolsController> logger)
+        IKnowledgeLookupService lookup, IHostEnvironment env, IConfiguration config, ILogger<AiToolsController> logger)
     {
+        _config = config;
         _entitlement = entitlement;
         _serviceArea = serviceArea;
         _lookup = lookup;
@@ -68,17 +71,20 @@ public class AiToolsController : ControllerBase
         using var reader = new StreamReader(Request.Body);
         var raw = await reader.ReadToEndAsync();
 
-        // Tool calls are authenticated by the ?k= token in the registered URL
-        // (Retell does not sign custom-function calls); a signature is still accepted.
+        // The LiveKit agent presents the shared voice-agent secret. Retell's calls are authenticated by
+        // the ?k= token in the registered URL (Retell does not sign custom-function calls); a signature
+        // is still accepted.
+        var fromAgent = VoiceAgentKeyAttribute.Matches(_config, Request.Headers[VoiceAgentKeyAttribute.HeaderName].ToString());
         var signature = Request.Headers["X-Retell-Signature"].ToString();
         var token = Request.Query["k"].ToString();
         var connection = await _connection.GetEffectiveAsync();
-        if (!RetellSignature.AcceptToolCall(connection.ApiKey, connection.VerifySignature, orgId, raw,
+        if (!fromAgent && !RetellSignature.AcceptToolCall(connection.ApiKey, connection.VerifySignature, orgId, raw,
                 signature, token, allowUnverified: _env.IsDevelopment()))
         {
             _logger.LogWarning(
-                "Rejected AI tool call for org {OrgId} on {Path}: tokenPresent={TokenPresent}, signaturePresent={SigPresent}",
-                orgId, Request.Path, !string.IsNullOrWhiteSpace(token), !string.IsNullOrWhiteSpace(signature));
+                "Rejected AI tool call for org {OrgId} on {Path}: tokenPresent={TokenPresent}, signaturePresent={SigPresent}, agentKeyPresent={AgentKeyPresent}",
+                orgId, Request.Path, !string.IsNullOrWhiteSpace(token), !string.IsNullOrWhiteSpace(signature),
+                Request.Headers.ContainsKey(VoiceAgentKeyAttribute.HeaderName));
             return (null, Unauthorized(new { result = "Unauthorized." }));
         }
 

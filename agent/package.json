@@ -1,0 +1,31 @@
+{
+  "name": "frontly-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Frontly's AI receptionist on LiveKit. Each call is answered with the tenant's prompt, stages and tools from the Frontly API.",
+  "scripts": {
+    "dev": "node src/main.ts dev",
+    "start": "node src/main.ts start",
+    "download-files": "node src/main.ts download-files",
+    "live-test": "node scripts/live-call-test.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test \"src/**/*.test.ts\""
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "dependencies": {
+    "@livekit/agents": "^1.9.5",
+    "@livekit/plugins-ai-coustics": "^0.3.5",
+    "@livekit/rtc-node": "^1.1.0",
+    "dotenv": "^17.4.2",
+    "livekit-server-sdk": "^2.13.3",
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@types/json-schema": "^7.0.15",
+    "@types/node": "^24.13.5",
+    "typescript": "^5.9.3"
+  }
+}
