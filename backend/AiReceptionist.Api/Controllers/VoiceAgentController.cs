@@ -93,7 +93,7 @@ public class VoiceAgentController : ControllerBase
             models = new
             {
                 stt = _config["LiveKit:Stt"] ?? "deepgram/nova-3",
-                llm = _config["LiveKit:Llm"] ?? "google/gemini-3-flash-preview",
+                llm = _config["LiveKit:Llm"] ?? "google/gemini-3-flash",
                 tts = _config["LiveKit:Tts"] ?? "deepgram/aura-2",
                 voice = AuraVoices.GetValueOrDefault(RetellVoices.Resolve(agent.Voice), "athena"),
             },

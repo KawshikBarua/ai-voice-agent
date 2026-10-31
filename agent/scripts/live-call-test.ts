@@ -8,7 +8,7 @@
 // lk.chat topic, which the agent takes as the caller's words. That exercises dispatch, the config
 // fetch, the LLM, tools and stage handoffs for real. It stops short of booking anything.
 
-import { ParticipantKind, Room, RoomEvent } from '@livekit/rtc-node';
+import { type Participant, ParticipantKind, Room, RoomEvent } from '@livekit/rtc-node';
 import { readFileSync } from 'node:fs';
 
 process.loadEnvFile(new URL('../.env.local', import.meta.url));
@@ -29,15 +29,21 @@ console.log(`room ${data.room}`);
 const room = new Room();
 const started = Date.now();
 const t = () => `${((Date.now() - started) / 1000).toFixed(1).padStart(5)}s`;
-let lastAgentText = Date.now();
 let agentJoined = false;
 let disconnected = false;
+// The agent publishes what it is doing as the lk.agent.state attribute: listening, thinking, speaking.
+let agentState = 'initializing';
 
+const watchAgent = (participant: Participant) => {
+  agentJoined = true;
+  agentState = participant.attributes['lk.agent.state'] ?? agentState;
+  console.log(`${t()} agent joined (${participant.identity})`);
+};
 room.on(RoomEvent.ParticipantConnected, (participant) => {
-  if (participant.kind === ParticipantKind.AGENT) {
-    agentJoined = true;
-    console.log(`${t()} agent joined (${participant.identity})`);
-  }
+  if (participant.kind === ParticipantKind.AGENT) watchAgent(participant);
+});
+room.on(RoomEvent.ParticipantAttributesChanged, (changed, participant) => {
+  if (participant.kind === ParticipantKind.AGENT && changed['lk.agent.state']) agentState = changed['lk.agent.state'];
 });
 room.on(RoomEvent.Disconnected, (reason) => {
   disconnected = true;
@@ -45,13 +51,13 @@ room.on(RoomEvent.Disconnected, (reason) => {
 });
 room.registerTextStreamHandler('lk.transcription', async (reader, sender) => {
   const text = (await reader.readAll()).trim();
-  if (!text) return;
-  lastAgentText = Date.now();
-  console.log(`${t()} ${sender.identity === room.localParticipant?.identity ? 'CALLER' : 'AGENT '}: ${text}`);
+  if (text && sender.identity !== room.localParticipant?.identity) console.log(`${t()} AGENT : ${text}`);
 });
 
 await room.connect(data.url, data.token, { autoSubscribe: true, dynacast: false });
 console.log(`${t()} connected as ${room.localParticipant!.identity}`);
+for (const participant of room.remoteParticipants.values())
+  if (participant.kind === ParticipantKind.AGENT) watchAgent(participant);
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const until = async (done: () => boolean, ms: number) => {
@@ -59,11 +65,19 @@ const until = async (done: () => boolean, ms: number) => {
   while (!done() && Date.now() < end) await sleep(200);
   return done();
 };
-// The agent has finished a reply once its transcription has been quiet for a while.
-const quietFor = async (ms: number, max: number) => {
+// A reply is over once the agent has started on it and is back to listening, and stays there.
+const replyDone = async (max: number) => {
   const end = Date.now() + max;
-  await sleep(1500);
-  while (Date.now() < end && Date.now() - lastAgentText < ms) await sleep(250);
+  await until(() => agentState !== 'listening' || disconnected, 8000);
+  let listeningSince = 0;
+  while (Date.now() < end && !disconnected) {
+    if (agentState === 'listening') {
+      listeningSince ||= Date.now();
+      if (Date.now() - listeningSince > 1500) return true;
+    } else listeningSince = 0;
+    await sleep(200);
+  }
+  return disconnected;
 };
 
 if (!(await until(() => agentJoined, 30_000))) {
@@ -71,20 +85,20 @@ if (!(await until(() => agentJoined, 30_000))) {
   await room.disconnect();
   process.exit(1);
 }
-await quietFor(4000, 20_000); // the greeting
+await replyDone(30_000); // the greeting
 
 const say = async (text: string) => {
   if (disconnected) return;
   console.log(`${t()} CALLER: ${text}`);
   await room.localParticipant!.sendText(text, { topic: 'lk.chat' });
-  await quietFor(5000, 40_000);
+  if (!(await replyDone(60_000))) console.log(`${t()} (still replying after 60s)`);
 };
 
 await say('Hi, what are your opening hours on weekdays?');
-await say("I'd like to book a general checkup for next Monday, please.");
+await say("I'd like to book a general checkup for next Monday, please. What times do you have?");
 await say("Actually, that's all for now. Thanks, goodbye.");
 
-await until(() => disconnected, 15_000);
+await until(() => disconnected, 20_000);
 console.log(disconnected ? `${t()} the agent ended the call` : `${t()} the agent did not hang up; leaving`);
 if (!disconnected) await room.disconnect();
 process.exit(0);

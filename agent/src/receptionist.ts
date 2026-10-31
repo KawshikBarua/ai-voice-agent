@@ -22,8 +22,9 @@ export interface CallControls {
  * stage's own prompt after it, as Retell's general prompt and state prompts do.
  *
  * `history` is the conversation so far, carried across a handoff so the new stage knows what the
- * caller already said; it then answers the request that moved the call along. The first stage
- * starts without it and waits for the caller instead.
+ * caller already said; on entering, the stage answers the request that moved the call along. That
+ * reply has to be asked for: the handoff alone leaves the caller in silence, because LiveKit drops
+ * the old stage's follow-up once the stage has changed.
  */
 export function createStageAgent(config: AgentConfig, stageName: string, controls: CallControls,
   history?: llm.ChatContext): voice.Agent {
@@ -36,12 +37,14 @@ export function createStageAgent(config: AgentConfig, stageName: string, control
       llm.tool({
         name: `go_to_${edge.to}`,
         description: edge.when,
-        execute: async (_args, { ctx }) =>
-          llm.handoff({
+        execute: async (_args, { ctx }) => {
+          console.info(`[${controls.call.callId}] stage ${stage.name} -> ${edge.to}`);
+          return llm.handoff({
             agent: createStageAgent(config, edge.to, controls,
               ctx.session.currentAgent.chatCtx.copy({ excludeInstructions: true })),
             returns: `Moved on to ${edge.to.replaceAll('_', ' ')}.`,
-          }),
+          });
+        },
       }),
     ),
   ];
@@ -66,8 +69,12 @@ function functionTool(tool: ToolConfig, controls: CallControls) {
         description: tool.description,
         parameters: tool.parameters ?? undefined,
         execute: async (args) => {
+          const started = Date.now();
           try {
-            return await callTool(controls.call, tool.name, args);
+            const reply = await callTool(controls.call, tool.name, args);
+            console.info(`[${controls.call.callId}] tool ${tool.name} ${JSON.stringify(args)} -> ` +
+              `${reply.length} chars in ${Date.now() - started} ms`);
+            return reply;
           } catch (error) {
             console.error(error);
             // Read by the model, which then tells the caller in its own words.
@@ -81,10 +88,15 @@ function functionTool(tool: ToolConfig, controls: CallControls) {
     case 'end_call':
       return llm.tool({
         name: tool.name,
-        description: tool.description,
+        // Without this the model says goodbye and leaves the line open. Added here rather than in
+        // the API's wording so Retell's agents, which end calls on their own, are unaffected.
+        description: `${tool.description} Call it in the same turn as your goodbye; saying goodbye alone does not end the call.`,
+        // Returns nothing: a tool with no output asks for no follow-up reply, and the goodbye was
+        // said in the same turn. Asking for one made the agent say goodbye twice.
         execute: async () => {
+          console.info(`[${controls.call.callId}] end_call`);
           controls.endCall();
-          return 'Say a short goodbye now. The call ends as soon as you finish speaking.';
+          return undefined;
         },
       });
 

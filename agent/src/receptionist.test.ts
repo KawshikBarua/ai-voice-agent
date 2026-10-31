@@ -21,7 +21,7 @@ const config: AgentConfig = {
   refusalInstructions: null,
   greeting: 'Thanks for calling Test Clinic.',
   language: 'en-US',
-  models: { stt: 'deepgram/nova-3', llm: 'google/gemini-3-flash-preview', tts: 'deepgram/aura-2', voice: 'athena' },
+  models: { stt: 'deepgram/nova-3', llm: 'google/gemini-3-flash', tts: 'deepgram/aura-2', voice: 'athena' },
   generalPrompt: 'GENERAL',
   startStage: 'triage',
   generalTools: [

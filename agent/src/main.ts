@@ -36,6 +36,18 @@ export default defineAgent({
       },
     });
 
+    // One line per model call, for tuning latency and the prompt size Retell-style token surcharges
+    // would bill on: time to first token, time to first audio, and how long end-of-turn waited.
+    session.on(voice.AgentSessionEventTypes.MetricsCollected, ({ metrics }) => {
+      if (metrics.type === 'llm_metrics')
+        console.info(`[${call.callId}] llm first token ${Math.round(metrics.ttftMs)} ms, done ${Math.round(metrics.durationMs)} ms, ` +
+          `${metrics.promptTokens} prompt tokens (${metrics.promptCachedTokens} cached), ${metrics.completionTokens} out`);
+      else if (metrics.type === 'tts_metrics')
+        console.info(`[${call.callId}] tts first audio ${Math.round(metrics.ttfbMs)} ms`);
+      else if (metrics.type === 'eou_metrics')
+        console.info(`[${call.callId}] end of turn after ${Math.round(metrics.endOfUtteranceDelayMs)} ms`);
+    });
+
     await session.start({
       agent: config.allowed
         ? createStageAgent(config, config.startStage, callControls(ctx, session, call))
@@ -96,12 +108,13 @@ function callControls(ctx: JobContext, session: voice.AgentSession, call: CallIn
     endCall() {
       if (ending) return;
       ending = true;
-      // The goodbye is the model's reply after end_call returns, so hang up when the agent stops
-      // speaking — or after a few seconds if it says nothing more.
+      // The goodbye is said in the same turn as end_call, so hang up once the agent is back to
+      // listening: after the goodbye has played out, or straight away if there was nothing to say.
+      if (session.agentState === 'listening') hangUp();
       session.on(voice.AgentSessionEventTypes.AgentStateChanged, (event) => {
-        if (event.oldState === 'speaking' && event.newState === 'listening') hangUp();
+        if (event.newState === 'listening') hangUp();
       });
-      setTimeout(hangUp, 10_000);
+      setTimeout(hangUp, 8_000);
     },
 
     async transfer(to) {
