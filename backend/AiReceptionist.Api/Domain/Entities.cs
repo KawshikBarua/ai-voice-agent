@@ -215,7 +215,9 @@ public class CallLog
     public int Id { get; set; }
     public int OrganizationId { get; set; }
     public int? CustomerId { get; set; }
-    public string? RetellCallId { get; set; }
+    /// <summary>The call's id at the voice platform (its LiveKit room, or a Retell call id on older
+    /// rows): what stops one call being recorded twice.</summary>
+    public string? ExternalCallId { get; set; }
     public string FromNumber { get; set; } = "";
     public string Direction { get; set; } = "Inbound";
     public string Status { get; set; } = "Completed"; // Completed | Missed | Transferred
@@ -488,29 +490,17 @@ public class AgentConfig
 {
     public int Id { get; set; }
     public int OrganizationId { get; set; }
-    public string Voice { get; set; } = RetellVoices.Default.Id;
+    public string Voice { get; set; } = AgentVoices.Default.Id;
     public string Language { get; set; } = "en-US";
     public string Greeting { get; set; } = "";
     public string? TransferNumber { get; set; }
-    public string? RetellAgentId { get; set; }
-    public string? RetellLlmId { get; set; }
 
-    /// <summary>The conversation flow the agent responds with once this tenant is moved off the
-    /// multi-prompt LLM Retell is retiring (see RetellService). The LLM id is kept beside it until
-    /// the move is final, so moving the tenant back reuses that LLM rather than rebuilding it.</summary>
-    public string? RetellConversationFlowId { get; set; }
-    public string? RetellKnowledgeBaseId { get; set; }
-    public string? RetellPhoneNumber { get; set; }
+    /// <summary>Set when the operator connects this tenant's agent, and cleared when they disconnect
+    /// it. The voice agent answers only for a tenant that has one.</summary>
+    public string? AgentId { get; set; }
 
-    // Where a disconnect parks the Retell ids it just detached. Disconnecting deliberately leaves
-    // the resources alive on the shared Retell account so it stays reversible, but that means the
-    // next Connect would otherwise create a second agent, LLM and knowledge base and abandon the
-    // first — one orphaned set per connect/disconnect cycle. Connect deletes whatever is parked
-    // here before it creates anything, which is what keeps one tenant to one set of resources.
-    public string? DetachedRetellAgentId { get; set; }
-    public string? DetachedRetellLlmId { get; set; }
-    public string? DetachedRetellConversationFlowId { get; set; }
-    public string? DetachedRetellKnowledgeBaseId { get; set; }
+    /// <summary>The number the AI answers for this tenant: how the agent knows whose call it is.</summary>
+    public string? PhoneNumber { get; set; }
 
     public DateTime? LastSyncedAt { get; set; }
     public bool Enabled { get; set; } = true;
@@ -541,20 +531,22 @@ public class AuditLog
     public DateTime CreatedAt { get; set; }
 }
 
-/// <summary>Platform-wide Retell AI connection — a single shared credential for the whole
-/// platform (one Retell account), managed centrally by SuperAdmin. Every tenant's agent is
-/// created under this one account, so the connection is not stored per-organization. Stored
-/// as a single row; falls back to appsettings (Retell:*) when a field is left empty.</summary>
-public class RetellConnection
+/// <summary>Platform-wide LiveKit connection — a single shared credential for the whole platform
+/// (one LiveKit project), managed centrally by SuperAdmin. Every tenant's calls run under this one
+/// project, so the connection is not stored per-organization. Stored as a single row; falls back to
+/// appsettings (LiveKit:*) when a field is left empty.</summary>
+public class LiveKitConnection
 {
     public int Id { get; set; }
+    public string? Url { get; set; }
     public string? ApiKey { get; set; }
-    public string ApiBaseUrl { get; set; } = "https://api.retellai.com";
-    public string? WebhookBaseUrl { get; set; }
+    public string? ApiSecret { get; set; }
     public string? DefaultVoiceId { get; set; }
-    public bool VerifySignature { get; set; } = true;
     public DateTime? ModifiedAt { get; set; }
     public int? ModifiedByUserId { get; set; }
+
+    public bool IsConfigured =>
+        !string.IsNullOrWhiteSpace(Url) && !string.IsNullOrWhiteSpace(ApiKey) && !string.IsNullOrWhiteSpace(ApiSecret);
 }
 
 /// <summary>Platform-wide wording of the prompt — the sections that are the same for every tenant:

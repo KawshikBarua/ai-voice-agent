@@ -95,64 +95,64 @@
 
 <div class="grid two">
 
-    @* ---------- Retell AI ---------- *@
+    @* ---------- LiveKit ---------- *@
     <div class="card">
-        <h2>Retell AI connection</h2>
+        <h2>LiveKit connection</h2>
         <p class="sub">Managed here only — the tenant has no access to this.</p>
 
-        @if (!Model.RetellApiKeyConfigured)
+        @if (!Model.LiveKitConfigured)
         {
             <div class="banner problem" style="margin-bottom:14px;">
-                No platform Retell API key is set, so agents cannot be created.
-                <a asp-controller="Retell" asp-action="Index">Configure it</a>.
+                LiveKit is not connected, so agents cannot be created.
+                <a asp-controller="LiveKit" asp-action="Index">Configure it</a>.
             </div>
         }
 
         @if (agent?.IsConnected == true)
         {
-            <div class="kv"><span>Agent id</span><span class="mono">@agent.RetellAgentId</span></div>
-            <div class="kv"><span>LLM id</span><span class="mono">@(agent.RetellLlmId ?? "—")</span></div>
-            @if (!string.IsNullOrWhiteSpace(agent.RetellConversationFlowId))
-            {
-                <div class="kv"><span>Conversation flow id</span><span class="mono">@agent.RetellConversationFlowId</span></div>
-            }
-            <div class="kv"><span>Phone number</span><span class="mono">@(agent.RetellPhoneNumber ?? "not set")</span></div>
+            <div class="kv"><span>Agent id</span><span class="mono">@agent.AgentId</span></div>
+            <div class="kv"><span>Phone number</span><span class="mono">@(agent.PhoneNumber ?? "not set")</span></div>
             <div class="kv"><span>Transfer number</span><span class="mono">@(agent.TransferNumber ?? "not set")</span></div>
             <div class="kv"><span>Voice / language</span><span>@agent.Voice · @agent.Language</span></div>
             <div class="kv"><span>Last synced</span><span>@Display.When(agent.LastSyncedAt)</span></div>
 
             <div class="actions" style="margin-top:14px;">
-                <form class="inline" method="post" asp-controller="Retell" asp-action="Resync"
+                <form class="inline" method="post" asp-controller="LiveKit" asp-action="Resync"
                       asp-route-orgId="@org.Id" asp-route-returnTo="details">
                     @Html.AntiForgeryToken()
                     <button class="btn" type="submit">Re-sync</button>
                 </form>
-                <form class="inline" method="post" asp-controller="Retell" asp-action="Disconnect"
+                <form class="inline" method="post" asp-controller="LiveKit" asp-action="TestCall"
+                      asp-route-orgId="@org.Id" asp-route-returnTo="details" target="_blank">
+                    @Html.AntiForgeryToken()
+                    <button class="btn outline" type="submit">Test call</button>
+                </form>
+                <form class="inline" method="post" asp-controller="LiveKit" asp-action="Disconnect"
                       asp-route-orgId="@org.Id" asp-route-returnTo="details"
-                      onsubmit="return confirm('Disconnect @org.Name from Retell? Its AI agent will stop answering calls.');">
+                      onsubmit="return confirm('Disconnect @org.Name? Its AI agent will stop answering calls.');">
                     @Html.AntiForgeryToken()
                     <button class="btn danger" type="submit">Disconnect</button>
                 </form>
             </div>
             <p class="note">
-                Re-sync updates this tenant's existing agent and knowledge base in place with their
-                current services, products, greeting and transfer number — nothing is created or
-                replaced. Disconnecting detaches the agent from this tenant; it stays on the Retell
-                account until this organization is connected again, which deletes it and builds a
-                fresh one. Either action affects only this organization.
+                The agent reads this tenant's services, products, greeting and transfer number as each
+                call starts, so their edits are live without a re-sync. Re-sync checks the LiveKit
+                connection and routes the phone number to the agent. Test call opens a browser call with
+                this tenant's agent. Disconnecting stops the agent answering, and a caller is told the
+                number is not in service, until this organization is connected again. Each action
+                affects only this organization.
             </p>
         }
         else
         {
             <p class="note" style="margin-top:0;">
-                This organization has no AI agent yet. Connecting creates its Retell LLM and agent from
-                the tenant's knowledge base, services, products and greeting — after first deleting
-                anything it left on the Retell account when it was last disconnected.
+                This organization has no AI agent yet. Connecting creates it from the tenant's knowledge
+                base, services, products and greeting, and routes its phone number to it.
             </p>
-            <form method="post" asp-controller="Retell" asp-action="Connect"
+            <form method="post" asp-controller="LiveKit" asp-action="Connect"
                   asp-route-orgId="@org.Id" asp-route-returnTo="details">
                 @Html.AntiForgeryToken()
-                <button class="btn" type="submit" disabled="@(!Model.RetellApiKeyConfigured)">Connect to Retell</button>
+                <button class="btn" type="submit" disabled="@(!Model.LiveKitConfigured)">Connect to LiveKit</button>
             </form>
         }
     </div>
@@ -165,39 +165,44 @@
         @if (agent is null)
         {
             <p class="note" style="margin-top:0;">
-                This organization has no agent configuration yet. Connect it to Retell first, then
-                its numbers can be set here.
+                This organization has no agent configuration yet. Connect it first, then its numbers
+                can be set here.
             </p>
         }
         else
         {
-            <form method="post" asp-controller="Retell" asp-action="SaveNumbers" asp-route-orgId="@org.Id">
+            <form method="post" asp-controller="LiveKit" asp-action="SaveNumbers" asp-route-orgId="@org.Id">
                 @Html.AntiForgeryToken()
                 <div class="field">
-                    <label for="RetellPhoneNumber">Retell phone number (the AI answers this)</label>
-                    <input type="text" id="RetellPhoneNumber" name="RetellPhoneNumber"
-                           value="@agent.RetellPhoneNumber" placeholder="+15551234567" />
+                    <label for="PhoneNumber">Phone number (the AI answers this)</label>
+                    <input type="text" id="PhoneNumber" name="PhoneNumber"
+                           value="@agent.PhoneNumber" placeholder="+15551234567" />
                     <div class="help">
-                        Must already exist on the Retell account. International format only. One number
-                        can serve only one organization.
+                        Must already be on the LiveKit project: rented under Telephony → Phone Numbers, or on
+                        an inbound SIP trunk. International format only. One number can serve only one
+                        organization.
                     </div>
                 </div>
                 <div class="field">
                     <label for="TransferNumber">Transfer number (human fallback)</label>
                     <input type="text" id="TransferNumber" name="TransferNumber"
                            value="@agent.TransferNumber" placeholder="+15551234567" />
-                    <div class="help">Dialled when the agent hands a live caller to a person. Leave blank to disable transfers.</div>
+                    <div class="help">
+                        Dialled when the agent hands a live caller to a person. Leave blank to disable
+                        transfers. LiveKit's own numbers cannot forward a call yet, so transfers need a
+                        number on a carrier's SIP trunk.
+                    </div>
                 </div>
                 <button class="btn" type="submit">Save numbers</button>
             </form>
             <p class="note">
                 @if (agent.IsConnected)
                 {
-                    <text>Saving re-syncs the agent immediately, so the change takes effect on Retell straight away.</text>
+                    <text>Saving routes the number to the agent immediately, so the change takes effect straight away.</text>
                 }
                 else
                 {
-                    <text>Saving stores the numbers; they take effect when this organization is connected to Retell.</text>
+                    <text>Saving stores the numbers; they take effect when this organization is connected.</text>
                 }
             </p>
         }

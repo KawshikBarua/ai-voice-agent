@@ -57,7 +57,7 @@ public class OrganizationRepository : IOrganizationRepository
                   WHERE cl.OrganizationId = o.Id AND cl.IsDeleted = 0 AND cl.Status = 'Transferred') AS TransferredCalls,
                (SELECT MAX(cl.StartedAt) FROM CallLogs cl
                   WHERE cl.OrganizationId = o.Id AND cl.IsDeleted = 0) AS LastCallAt,
-               ac.RetellAgentId, ac.RetellPhoneNumber, ac.LastSyncedAt,
+               ac.AgentId, ac.PhoneNumber, ac.LastSyncedAt,
                ISNULL(ac.Enabled, 0) AS AgentEnabled,
                s.PlanName, s.BillingCycle, s.Amount AS SubscriptionAmount,
                s.Currency AS SubscriptionCurrency, s.CurrentPeriodEnd, s.GraceDays, s.AutoSuspend,
@@ -152,8 +152,7 @@ public class OrganizationRepository : IOrganizationRepository
     {
         using var conn = _db.Create();
         return await conn.QuerySingleOrDefaultAsync<OrganizationAgent>(@"
-            SELECT OrganizationId, Voice, Language, TransferNumber, RetellAgentId, RetellLlmId,
-                   RetellConversationFlowId, RetellKnowledgeBaseId, RetellPhoneNumber, LastSyncedAt, Enabled
+            SELECT OrganizationId, Voice, Language, TransferNumber, AgentId, PhoneNumber, LastSyncedAt, Enabled
             FROM AgentConfig WHERE OrganizationId = @orgId", new { orgId });
     }
 

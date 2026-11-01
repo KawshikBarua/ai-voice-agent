@@ -102,7 +102,7 @@ public static class PromptDefaults
         """;
 
     // ---- States ----
-    // The agent is a multi-prompt Retell LLM: everything above is the general prompt, in force on
+    // The agent runs in stages: everything above is the general prompt, in force on
     // every turn, and exactly one of the sections below is appended to it — the one for the stage
     // the call is in. Each stage also carries only the tools it needs, so the agent is never
     // choosing between six tools while the caller is still explaining why they rang.

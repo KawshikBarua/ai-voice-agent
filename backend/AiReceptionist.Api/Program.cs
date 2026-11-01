@@ -46,7 +46,7 @@ var scenarioName = seedScenario && args.Length > 1 ? args[1] : null;
 var builder = WebApplication.CreateBuilder(
     seedTenants ? args[1..] : seedScenario ? args[Math.Min(2, args.Length)..] : args);
 
-// Git-ignored local secrets (e.g. Retell API key) — see appsettings.Local.json
+// Git-ignored local secrets (e.g. LiveKit keys) — see appsettings.Local.json
 builder.Configuration.AddJsonFile("appsettings.Local.json", optional: true, reloadOnChange: true);
 
 // ---------- Services ----------
@@ -97,15 +97,10 @@ builder.Services.AddScoped<ITokenService, TokenService>();
 builder.Services.AddScoped<IPromptBuilderService, PromptBuilderService>();
 builder.Services.AddScoped<IKnowledgeLookupService, KnowledgeLookupService>();
 
-// Retell AI integration (SRS §14–15): agent sync + background re-sync worker
-builder.Services.AddHttpClient<IRetellService, RetellService>();
-builder.Services.AddSingleton<IRetellSyncQueue, RetellSyncQueue>();
-builder.Services.AddHostedService<RetellSyncWorker>();
-// The net under the call webhook: imports anything it did not deliver, so minutes move on their
-// own instead of waiting for somebody to press Sync. The status object is shared with the calls
-// controller, which is where the dashboard reads the countdown from.
-builder.Services.AddSingleton<CallSyncStatus>();
-builder.Services.AddHostedService<CallBackfillWorker>();
+// LiveKit (SRS §14–15): connecting agents and routing numbers. The agent reports each call as it
+// ends, and LiveKit's webhook is the net under that; both record through the same service.
+builder.Services.AddHttpClient<ILiveKitService, LiveKitService>();
+builder.Services.AddScoped<ICallRecorder, CallRecorder>();
 
 // Transferred-call intent capture: mine transcripts for booking intent (Anthropic)
 builder.Services.AddHttpClient<ICallIntentService, CallIntentService>();
@@ -134,7 +129,7 @@ builder.Services.AddScoped<IDashboardRepository, DashboardRepository>();
 builder.Services.AddScoped<IAuditRepository, AuditRepository>();
 builder.Services.AddScoped<IAiToolsRepository, AiToolsRepository>();
 builder.Services.AddScoped<ICallActionSuggestionRepository, CallActionSuggestionRepository>();
-builder.Services.AddScoped<IRetellConnectionRepository, RetellConnectionRepository>();
+builder.Services.AddScoped<ILiveKitConnectionRepository, LiveKitConnectionRepository>();
 builder.Services.AddScoped<IPromptTemplateRepository, PromptTemplateRepository>();
 builder.Services.AddScoped<IBusinessLocationRepository, BusinessLocationRepository>();
 
@@ -173,12 +168,9 @@ builder.Services.AddHostedService<BillingPeriodWorker>();
 // actually collected and applies anything no delivery ever arrived for.
 builder.Services.AddHostedService<BillingReconciliationWorker>();
 
-// Whether an organization may be answered at all. Read by the inbound-call webhook and by every
+// Whether an organization may be answered at all. Read by the agent as each call starts and by every
 // live-call tool, so a customer on no plan — or one who has stopped paying — is not served.
 builder.Services.AddScoped<ICallEntitlementService, CallEntitlementService>();
-// Refusing the webhook only works while Retell can reach us. Detaching the number is the stop that
-// holds regardless, and this is what applies and lifts it without an operator in the loop.
-builder.Services.AddHostedService<CallEntitlementWorker>();
 
 // JWT authentication (SRS §5, §20)
 var jwtSecret = Environment.GetEnvironmentVariable("JWT__SECRET") ?? builder.Configuration["Jwt:Secret"];
@@ -225,12 +217,12 @@ builder.Services.AddRateLimiter(options =>
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
     options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(ctx =>
     {
-        // Retell's live-call tools and webhooks arrive from few egress IPs at high volume —
+        // The agent's live-call tools and LiveKit's webhooks arrive from few IPs at high volume —
         // give them their own generous bucket so calls are never throttled mid-conversation.
         var path = ctx.Request.Path.Value ?? "";
         if (path.StartsWith("/api/v1/ai/tools", StringComparison.OrdinalIgnoreCase) ||
             path.StartsWith("/api/v1/webhooks", StringComparison.OrdinalIgnoreCase))
-            return RateLimitPartition.GetFixedWindowLimiter("retell-traffic",
+            return RateLimitPartition.GetFixedWindowLimiter("voice-traffic",
                 _ => new FixedWindowRateLimiterOptions { PermitLimit = 3000, Window = TimeSpan.FromMinutes(1) });
 
         return RateLimitPartition.GetFixedWindowLimiter(
@@ -282,14 +274,13 @@ if (seedScenario)
 }
 
 // ---------- Secret hygiene ----------
-// The Retell key is not merely an API credential: it doubles as the HMAC secret for inbound
-// webhooks and live-call tool tokens, so leaking it lets an attacker forge traffic into this API
-// rather than just spend Retell credits. Because GetEffectiveAsync accepts Retell:ApiKey from any
-// configuration source, a key pasted into a tracked file works silently while shipping with the
-// repo — the failure mode is invisible at runtime, so report it at boot instead.
+// The LiveKit secret is not merely an API credential: it signs inbound webhooks and call tokens, so
+// leaking it lets an attacker forge traffic into this API rather than just spend LiveKit credits.
+// Because GetEffectiveAsync accepts LiveKit:ApiSecret from any configuration source, a secret pasted
+// into a tracked file works silently while shipping with the repo — the failure mode is invisible at
+// runtime, so report it at boot instead.
 foreach (var (key, label) in new[]
 {
-    ("Retell:ApiKey", "Retell API key"),
     ("Jwt:Secret", "JWT signing key"),
     ("Platform:AdminKey", "platform administration key"),
     ("Anthropic:ApiKey", "Anthropic API key"),
@@ -338,7 +329,7 @@ else if (!pushOptions.Configured)
 
 // The "_"-prefixed entries in appsettings.json are documentation — nothing reads them — so a real
 // secret parked there is exposed for no functional benefit. Prose has spaces; secrets do not.
-foreach (var slot in new[] { "Retell:_ApiKey", "Jwt:_Secret", "Platform:_AdminKey" })
+foreach (var slot in new[] { "Jwt:_Secret", "Platform:_AdminKey" })
 {
     if (app.Configuration[slot] is { Length: > 0 } note && !note.Contains(' '))
         app.Logger.LogWarning(
@@ -346,20 +337,20 @@ foreach (var slot in new[] { "Retell:_ApiKey", "Jwt:_Secret", "Platform:_AdminKe
             "entry is a comment and is never read — delete it and rotate the value.", slot);
 }
 
-// A key resolved from configuration rather than the RetellConnection row still works, but it means
+// A key resolved from configuration rather than the LiveKitConnection row still works, but it means
 // the super admin console is not the source of truth and rotation needs a redeploy.
 try
 {
     using var scope = app.Services.CreateScope();
-    var stored = await scope.ServiceProvider.GetRequiredService<IRetellConnectionRepository>().GetAsync();
-    if (string.IsNullOrWhiteSpace(stored?.ApiKey) && !string.IsNullOrWhiteSpace(app.Configuration["Retell:ApiKey"]))
+    var stored = await scope.ServiceProvider.GetRequiredService<ILiveKitConnectionRepository>().GetAsync();
+    if (string.IsNullOrWhiteSpace(stored?.ApiSecret) && !string.IsNullOrWhiteSpace(app.Configuration["LiveKit:ApiSecret"]))
         app.Logger.LogWarning(
-            "Retell API key is resolving from configuration, not the RetellConnection row. Set it in " +
-            "the super admin console (Retell AI) so it can be rotated without a redeploy.");
+            "The LiveKit keys are resolving from configuration, not the LiveKitConnection row. Set them in " +
+            "the super admin console (LiveKit) so they can be rotated without a redeploy.");
 }
 catch (Exception ex)
 {
-    app.Logger.LogDebug(ex, "Skipped the Retell key source check (database unavailable).");
+    app.Logger.LogDebug(ex, "Skipped the LiveKit key source check (database unavailable).");
 }
 
 // ---------- Pipeline ----------
@@ -396,7 +387,7 @@ app.UseCors("Frontend");
 // of the sealed body, and Content-Encoding still describes it) and inside CORS (so the browser
 // is allowed to read a session-expired response and retry the handshake). Everything after this
 // point — rate limiter rejections, 401s, validation errors, controller output — is sealed for a
-// client that presents a session; Retell and the platform endpoints are exempt by path.
+// client that presents a session; LiveKit, the voice agent and the platform endpoints are exempt by path.
 if (app.Configuration.GetValue("Encryption:Enabled", true))
     app.UseMiddleware<PayloadEncryptionMiddleware>();
 

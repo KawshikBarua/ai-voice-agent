@@ -4,7 +4,7 @@ using AiReceptionist.Api.Data.Repositories;
 
 namespace AiReceptionist.Api.Services;
 
-/// <summary>The stages of a call. Each is a Retell LLM state or a conversation-flow node: its own
+/// <summary>The stages of a call. Each is its own LiveKit agent stage: its own
 /// prompt and its own tools.</summary>
 public static class AgentStates
 {
@@ -16,7 +16,7 @@ public static class AgentStates
     public static readonly string[] All = [Triage, Scheduling, Booking, ExistingBooking];
 }
 
-/// <summary>A tenant's prompt as Retell receives it: the general prompt, in force on every turn,
+/// <summary>A tenant's prompt as the agent receives it: the general prompt, in force on every turn,
 /// and one prompt per state, appended to it while the call is in that state.</summary>
 public record AgentPrompt(string General, IReadOnlyDictionary<string, string> States)
 {
@@ -35,7 +35,7 @@ public record AgentPrompt(string General, IReadOnlyDictionary<string, string> St
 ///  • <b>lookup_info</b> — fetched when a caller asks: prices, services, products, opening hours
 ///    and closures, FAQs and policies (see <see cref="IKnowledgeLookupService"/>).
 ///
-/// Everything in the first two is paid for on every turn of every call, and Retell scales the bill
+/// Everything in the first two is paid for on every turn of every call, and the provider scales the bill
 /// once a turn's context passes 4,000 tokens — the conversation and tool replies included. So the
 /// rule for this class is that a line earns its place by changing what the agent does; anything
 /// the agent only needs when it is asked about goes behind the lookup instead.
@@ -234,18 +234,14 @@ public class PromptBuilderService : IPromptBuilderService
             scheduling.AppendLine("- Check \"today\" first. If it has a slot, lead with it; if not, say so and offer the earliest. Never promise today without a slot.");
         }
 
-        // Last on purpose. This prompt is built when the tenant syncs, not per call, so a date written
-        // in here would be wrong by tomorrow. {{current_time_<iana>}} is Retell's own placeholder: it
-        // is filled in as each call starts, in this tenant's timezone — every organization gets its
-        // own, and the inbound webhook overwrites it with our value so a Retell-side fault cannot
-        // leave the agent guessing. Being the only text that changes from call to call, it goes after
-        // everything that does not, so the model provider can reuse its cached copy of the rest of the
-        // prompt across calls. The rules below it matter as much as the value: left to itself the
-        // model dates everything from its training cutoff, which is how "tomorrow" lands in the wrong year.
-        var clock = "{{current_time_" + TenantTime.IanaId(org.Timezone) + "}}";
+        // No date in here: the agent adds the tenant's current time after all of this, as the last
+        // line of its instructions, so the text that changes from call to call comes after everything
+        // that does not and the model provider can reuse its cached copy of the rest. The rules below
+        // matter as much as the value: left to itself the model dates everything from its training
+        // cutoff, which is how "tomorrow" lands in the wrong year.
         sb.AppendLine();
         sb.AppendLine("## Right now");
-        sb.AppendLine($"- It is {clock} ({org.Timezone}); every date and time you say is in that timezone. Trust this, never your own sense of the date.");
+        sb.AppendLine($"- Every date and time you say is in {org.Timezone}. Trust the current time given at the very end of these instructions, never your own sense of the date.");
         sb.AppendLine("- Never work out dates yourself: give the tools the caller's words (\"tomorrow\", \"next Friday\") and use the date they return.");
 
         return new AgentPrompt(sb.ToString(), new Dictionary<string, string>

@@ -23,7 +23,7 @@ public interface IBillingRepository
     // ---- read-only views of what the tenant API owns ----
     // Tiers, closed periods and invoices are written by the API (it holds the Stripe key); this
     // console reads them directly for display and drives every change through the platform
-    // endpoints, the same way it already does for Retell.
+    // endpoints, the same way it already does for LiveKit.
 
     Task<IReadOnlyList<PricingPlan>> ListPlansAsync(bool activeOnly = false);
 

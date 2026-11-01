@@ -28,16 +28,14 @@ public class LocationsController : ControllerBase
     private readonly IGeocodingService _geocoding;
     private readonly ITenantProvider _tenant;
     private readonly IAuditRepository _audit;
-    private readonly IRetellSyncQueue _retellSync;
 
     public LocationsController(IBusinessLocationRepository locations, IGeocodingService geocoding,
-        ITenantProvider tenant, IAuditRepository audit, IRetellSyncQueue retellSync)
+        ITenantProvider tenant, IAuditRepository audit)
     {
         _locations = locations;
         _geocoding = geocoding;
         _tenant = tenant;
         _audit = audit;
-        _retellSync = retellSync;
     }
 
     [HttpGet]
@@ -158,6 +156,5 @@ public class LocationsController : ControllerBase
     {
         await _audit.LogAsync(_tenant.OrganizationId, _tenant.UserId, action, detail);
         // The prompt states where the business works, so the agent has to be told it changed.
-        _retellSync.Enqueue(_tenant.OrganizationId);
     }
 }

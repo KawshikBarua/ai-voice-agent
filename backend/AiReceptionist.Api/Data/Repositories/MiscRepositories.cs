@@ -11,55 +11,22 @@ public interface ICallRepository
     Task<CursorPage<CallLog>> ListAsync(int orgId, KeysetCursor? after, int pageSize);
     Task<CallLog?> GetAsync(int orgId, int id);
 
-    /// <summary>Records a call. Returns 0 when this Retell call is already on record — the
-    /// existence check callers make first is a read, so two deliveries of the same webhook can both
-    /// pass it; the unique index is what actually decides, and losing that race is not an error.</summary>
+    /// <summary>Records a call. Returns 0 when this call is already on record — the existence check
+    /// callers make first is a read, so two reports of the same call can both pass it; the unique
+    /// index is what actually decides, and losing that race is not an error.</summary>
     Task<int> CreateAsync(CallLog call);
-    Task<bool> UpdateAnalysisAsync(int orgId, string retellCallId, string summary);
-    Task<bool> ExistsByRetellIdAsync(int orgId, string retellCallId);
-
-    /// <summary>What is on record for each of these Retell calls — just enough to tell whether it
-    /// still matches what Retell says. Keyed by Retell call id; a missing key means not recorded.</summary>
-    Task<IReadOnlyDictionary<string, RecordedCall>> GetRecordedAsync(
-        int orgId, IReadOnlyCollection<string> retellCallIds);
+    Task<bool> ExistsByCallIdAsync(int orgId, string externalCallId);
 
     /// <summary>
-    /// Brings a call already on record into line with Retell's final reading of it, and says what
-    /// its duration was before and after. Null when the call is not on record.
+    /// Brings a call already on record into line with a later report of it, and says what its duration
+    /// was before and after. Null when the call is not on record.
     ///
-    /// The duration is only ever replaced by a finished call's real, non-zero length, and never on a
-    /// call whose minutes have already been claimed by a closed billing period: an invoice that has
-    /// gone out stays exactly as it was issued. Such a call is reported through
-    /// <see cref="CallCorrection.LockedByInvoice"/> so the difference can be seen and credited by
-    /// hand rather than silently re-billed.
+    /// The duration is only ever replaced by a real, non-zero length, and never on a call whose minutes
+    /// have already been claimed by a closed billing period: an invoice that has gone out stays exactly
+    /// as it was issued. Such a call is reported through <see cref="CallCorrection.LockedByInvoice"/> so
+    /// the difference can be seen and credited by hand rather than silently re-billed.
     /// </summary>
-    Task<CallCorrection?> ReconcileAsync(int orgId, RetellCallReading fresh);
-}
-
-/// <summary>The billing-relevant facts about one recorded call.</summary>
-public sealed class RecordedCall
-{
-    public string RetellCallId { get; init; } = "";
-    public int DurationSeconds { get; init; }
-    public string Status { get; init; } = "";
-    public bool HasTranscript { get; init; }
-    public bool HasRecording { get; init; }
-    public DateTime? BilledPeriodEnd { get; init; }
-
-    /// <summary>True when Retell's finished reading of this call says something the record does
-    /// not: a different length, a different ending, or a transcript or recording it is missing.
-    /// An invoiced call's length is not counted as a difference — it cannot be changed here.</summary>
-    public bool DiffersFrom(RetellCallReading fresh) =>
-        fresh.IsFinished && (
-            (BilledPeriodEnd is null && fresh.DurationSeconds > 0 && fresh.DurationSeconds != DurationSeconds)
-            || (fresh.Status is { } status && status != Status)
-            || (!HasTranscript && fresh.Transcript is not null)
-            || (!HasRecording && fresh.RecordingUrl is not null));
-
-    /// <summary>Already invoiced at a length Retell does not agree with.</summary>
-    public bool InvoicedAtWrongLength(RetellCallReading fresh) =>
-        BilledPeriodEnd is not null && fresh.IsFinished
-        && fresh.DurationSeconds > 0 && fresh.DurationSeconds != DurationSeconds;
+    Task<CallCorrection?> ReconcileAsync(int orgId, CallReading fresh);
 }
 
 /// <summary>What a <see cref="ICallRepository.ReconcileAsync"/> did to a call's duration.</summary>
@@ -125,62 +92,35 @@ public class CallRepository : ICallRepository
             // IsTrial is decided here, from the organization's trial window as it stands when the
             // call is recorded — the one moment that is known to be right (see DbInitializer).
             return await conn.ExecuteScalarAsync<int>(@"
-                INSERT INTO CallLogs (OrganizationId, CustomerId, RetellCallId, FromNumber, Direction, Status, DurationSeconds, Transcript, RecordingUrl, Summary, StartedAt, IsTrial)
+                INSERT INTO CallLogs (OrganizationId, CustomerId, ExternalCallId, FromNumber, Direction, Status, DurationSeconds, Transcript, RecordingUrl, Summary, StartedAt, IsTrial)
                 OUTPUT INSERTED.Id
-                SELECT @OrganizationId, @CustomerId, @RetellCallId, @FromNumber, @Direction, @Status, @DurationSeconds, @Transcript, @RecordingUrl, @Summary, @StartedAt,
+                SELECT @OrganizationId, @CustomerId, @ExternalCallId, @FromNumber, @Direction, @Status, @DurationSeconds, @Transcript, @RecordingUrl, @Summary, @StartedAt,
                        CASE WHEN o.TrialEndsAt > @StartedAt AND ISNULL(o.TrialStartedAt, @StartedAt) <= @StartedAt
                             THEN 1 ELSE 0 END
                 FROM Organizations o WHERE o.Id = @OrganizationId", call);
         }
         catch (Microsoft.Data.SqlClient.SqlException ex) when (ex.Number is 2601 or 2627)
         {
-            // UX_CallLogs_Org_RetellCallId: a concurrent delivery of the same webhook got there
-            // first. That is the index doing its job, not a fault — the call is on record either
-            // way, and the caller must not turn this into a 500 that has Retell redeliver forever.
+            // UX_CallLogs_Org_ExternalCallId: another report of the same call got there first. That
+            // is the index doing its job, not a fault — the call is on record either way, and the
+            // caller must not turn this into a 500 that has it delivered again and again.
             return 0;
         }
     }
 
-    public async Task<bool> ExistsByRetellIdAsync(int orgId, string retellCallId)
+    public async Task<bool> ExistsByCallIdAsync(int orgId, string externalCallId)
     {
         using var conn = _db.Create();
         return await conn.ExecuteScalarAsync<int>(@"
             SELECT COUNT(*) FROM CallLogs
-            WHERE OrganizationId=@orgId AND RetellCallId=@retellCallId AND IsDeleted=0",
-            new { orgId, retellCallId }) > 0;
+            WHERE OrganizationId=@orgId AND ExternalCallId=@externalCallId AND IsDeleted=0",
+            new { orgId, externalCallId }) > 0;
     }
 
-    public async Task<IReadOnlyDictionary<string, RecordedCall>> GetRecordedAsync(
-        int orgId, IReadOnlyCollection<string> retellCallIds)
-    {
-        var found = new Dictionary<string, RecordedCall>(StringComparer.Ordinal);
-        if (retellCallIds.Count == 0) return found;
-
-        using var conn = _db.Create();
-        // Chunked well under SQL Server's 2,100-parameter limit, since a deep sync can list
-        // a thousand calls in a page.
-        foreach (var chunk in retellCallIds.Distinct().Chunk(500))
-        {
-            var rows = await conn.QueryAsync<RecordedCall>(@"
-                SELECT RetellCallId, DurationSeconds, Status,
-                       CAST(CASE WHEN Transcript IS NULL THEN 0 ELSE 1 END AS BIT) AS HasTranscript,
-                       CAST(CASE WHEN RecordingUrl IS NULL THEN 0 ELSE 1 END AS BIT) AS HasRecording,
-                       BilledPeriodEnd
-                FROM CallLogs
-                WHERE OrganizationId = @orgId AND IsDeleted = 0 AND RetellCallId IN @ids",
-                new { orgId, ids = chunk });
-            foreach (var row in rows) found[row.RetellCallId] = row;
-        }
-        return found;
-    }
-
-    public async Task<CallCorrection?> ReconcileAsync(int orgId, RetellCallReading fresh)
+    public async Task<CallCorrection?> ReconcileAsync(int orgId, CallReading fresh)
     {
         if (fresh.CallId is null) return null;
 
-        // Only a finished call's reading is final. Anything earlier would be writing a partial
-        // transcript or a length that is still growing over the record.
-        var finished = fresh.IsFinished;
         using var conn = _db.Create();
         return await conn.QuerySingleOrDefaultAsync<CallCorrection>(@"
             UPDATE CallLogs SET
@@ -194,27 +134,17 @@ public class CallRepository : ICallRepository
                    DELETED.DurationSeconds AS PreviousSeconds,
                    INSERTED.DurationSeconds AS CurrentSeconds,
                    DELETED.BilledPeriodEnd AS BilledPeriodEnd
-            WHERE OrganizationId = @orgId AND RetellCallId = @callId AND IsDeleted = 0",
+            WHERE OrganizationId = @orgId AND ExternalCallId = @callId AND IsDeleted = 0",
             new
             {
                 orgId,
                 callId = fresh.CallId,
-                seconds = finished && fresh.DurationSeconds > 0 ? fresh.DurationSeconds : (int?)null,
-                status = finished ? fresh.Status : null,
-                transcript = finished ? fresh.Transcript : null,
-                recordingUrl = finished ? fresh.RecordingUrl : null,
+                seconds = fresh.DurationSeconds > 0 ? fresh.DurationSeconds : (int?)null,
+                status = fresh.Status,
+                transcript = fresh.Transcript,
+                recordingUrl = fresh.RecordingUrl,
                 summary = fresh.Summary,
             });
-    }
-
-    public async Task<bool> UpdateAnalysisAsync(int orgId, string retellCallId, string summary)
-    {
-        using var conn = _db.Create();
-        var rows = await conn.ExecuteAsync(@"
-            UPDATE CallLogs SET Summary=@summary
-            WHERE OrganizationId=@orgId AND RetellCallId=@retellCallId AND IsDeleted=0",
-            new { orgId, retellCallId, summary });
-        return rows > 0;
     }
 }
 
@@ -344,9 +274,7 @@ public interface ISettingsRepository
 
     Task UpdateOrganizationAsync(Organization org);
     Task<AgentConfig?> GetAgentConfigAsync(int orgId);
-    Task<AgentConfig?> GetAgentConfigByRetellAgentIdAsync(string retellAgentId);
-    Task<int?> FindOrganizationByRetellPhoneNumberAsync(string phoneNumber, int excludeOrgId);
-    Task<bool> AnyOtherOrganizationNamedAsync(int orgId, string name);
+    Task<int?> FindOrganizationByPhoneNumberAsync(string phoneNumber, int excludeOrgId);
     Task UpsertAgentConfigAsync(AgentConfig config);
     Task<IEnumerable<int>> GetConnectedOrganizationIdsAsync();
 }
@@ -395,7 +323,7 @@ public class SettingsRepository : ISettingsRepository
         await _cache.RemoveAsync(CacheKeys.Org(org.Id));
     }
 
-    /// <summary>Cached: read by every webhook, every sync pass and every backfill.</summary>
+    /// <summary>Cached: read by every call as it starts, and by the webhook as it ends.</summary>
     public Task<AgentConfig?> GetAgentConfigAsync(int orgId) =>
         _cache.GetOrSetAsync(CacheKeys.Agent(orgId), CacheTtl.Config, async () =>
         {
@@ -404,9 +332,7 @@ public class SettingsRepository : ISettingsRepository
                 "SELECT * FROM AgentConfig WHERE OrganizationId=@orgId", new { orgId });
         });
 
-    // Hidden (soft-deleted) organizations are excluded: their stale config must never be
-    // pushed to Retell, where it would overwrite the agent of whichever live tenant shares
-    // the same agent id.
+    // Hidden (soft-deleted) organizations are excluded: they are not taking calls.
     public async Task<IEnumerable<int>> GetConnectedOrganizationIdsAsync()
     {
         using var conn = _db.Create();
@@ -414,51 +340,24 @@ public class SettingsRepository : ISettingsRepository
             SELECT ac.OrganizationId
             FROM AgentConfig ac
             JOIN Organizations o ON o.Id = ac.OrganizationId
-            WHERE ac.RetellAgentId IS NOT NULL AND o.IsDeleted = 0");
+            WHERE ac.AgentId IS NOT NULL AND o.IsDeleted = 0");
     }
 
-    public async Task<AgentConfig?> GetAgentConfigByRetellAgentIdAsync(string retellAgentId)
-    {
-        using var conn = _db.Create();
-        // QueryFirstOrDefault, not QuerySingleOrDefault: if two tenants ever end up sharing an
-        // agent id the webhook must still resolve a tenant rather than throw and 500 every
-        // inbound call event. Live organizations win over hidden ones.
-        return await conn.QueryFirstOrDefaultAsync<AgentConfig>(@"
-            SELECT TOP 1 ac.*
-            FROM AgentConfig ac
-            JOIN Organizations o ON o.Id = ac.OrganizationId
-            WHERE ac.RetellAgentId = @retellAgentId AND o.IsDeleted = 0
-            ORDER BY ac.OrganizationId",
-            new { retellAgentId });
-    }
-
-    /// <summary>Returns the organization that already claims this Retell number, if any. One
-    /// Retell account is shared by every tenant, so a number may only answer for one of them —
-    /// otherwise a tenant could point someone else's number at their own agent.
+    /// <summary>Returns the organization that claims this number, if any. One LiveKit project serves
+    /// every tenant and the number dialled is what says whose call it is, so a number may only answer
+    /// for one of them — otherwise a tenant could point someone else's number at their own agent.
     /// Compares canonical E.164 values (the form every number is stored in).</summary>
-    public async Task<int?> FindOrganizationByRetellPhoneNumberAsync(string phoneNumber, int excludeOrgId)
+    public async Task<int?> FindOrganizationByPhoneNumberAsync(string phoneNumber, int excludeOrgId)
     {
         using var conn = _db.Create();
         return await conn.ExecuteScalarAsync<int?>(@"
             SELECT TOP 1 ac.OrganizationId
             FROM AgentConfig ac
             JOIN Organizations o ON o.Id = ac.OrganizationId
-            WHERE ac.RetellPhoneNumber = @phoneNumber
+            WHERE ac.PhoneNumber = @phoneNumber
               AND ac.OrganizationId <> @excludeOrgId
               AND o.IsDeleted = 0",
             new { phoneNumber, excludeOrgId });
-    }
-
-    /// <summary>True when any other organization goes by this name. Asked before deleting a Retell
-    /// resource that can only be recognised by the name it was given, so two tenants called the
-    /// same thing can never clean up each other's content. Hidden organizations count: their
-    /// resources may still be on the account.</summary>
-    public async Task<bool> AnyOtherOrganizationNamedAsync(int orgId, string name)
-    {
-        using var conn = _db.Create();
-        return await conn.ExecuteScalarAsync<int>(
-            "SELECT COUNT(1) FROM Organizations WHERE Id <> @orgId AND Name = @name",
-            new { orgId, name }) > 0;
     }
 
     public async Task UpsertAgentConfigAsync(AgentConfig c)
@@ -484,25 +383,16 @@ public class SettingsRepository : ISettingsRepository
             MERGE AgentConfig AS t
             USING (SELECT @OrganizationId AS OrganizationId) AS s ON t.OrganizationId = s.OrganizationId
             WHEN MATCHED THEN UPDATE SET Voice=@Voice, Language=@Language, Greeting=@Greeting,
-                TransferNumber=@TransferNumber, RetellAgentId=@RetellAgentId, RetellLlmId=@RetellLlmId,
-                RetellConversationFlowId=@RetellConversationFlowId, RetellKnowledgeBaseId=@RetellKnowledgeBaseId,
-                DetachedRetellAgentId=@DetachedRetellAgentId, DetachedRetellLlmId=@DetachedRetellLlmId,
-                DetachedRetellConversationFlowId=@DetachedRetellConversationFlowId,
-                DetachedRetellKnowledgeBaseId=@DetachedRetellKnowledgeBaseId,
-                RetellPhoneNumber=@RetellPhoneNumber, LastSyncedAt=@LastSyncedAt, Enabled=@Enabled,
+                TransferNumber=@TransferNumber, AgentId=@AgentId, PhoneNumber=@PhoneNumber,
+                LastSyncedAt=@LastSyncedAt, Enabled=@Enabled,
                 EnabledToolsJson=@EnabledToolsJson, ModifiedAt=GETUTCDATE()
             WHEN NOT MATCHED THEN INSERT (OrganizationId, Voice, Language, Greeting, TransferNumber,
-                RetellAgentId, RetellLlmId, RetellConversationFlowId, RetellKnowledgeBaseId, DetachedRetellAgentId,
-                DetachedRetellLlmId, DetachedRetellConversationFlowId, DetachedRetellKnowledgeBaseId,
-                RetellPhoneNumber, LastSyncedAt, Enabled, EnabledToolsJson)
+                AgentId, PhoneNumber, LastSyncedAt, Enabled, EnabledToolsJson)
                 VALUES (@OrganizationId, @Voice, @Language, @Greeting, @TransferNumber,
-                @RetellAgentId, @RetellLlmId, @RetellConversationFlowId, @RetellKnowledgeBaseId, @DetachedRetellAgentId,
-                @DetachedRetellLlmId, @DetachedRetellConversationFlowId, @DetachedRetellKnowledgeBaseId,
-                @RetellPhoneNumber, @LastSyncedAt, @Enabled, @EnabledToolsJson);", c);
+                @AgentId, @PhoneNumber, @LastSyncedAt, @Enabled, @EnabledToolsJson);", c);
 
         // Connecting, disconnecting or stopping an agent all land here, and every one of them has
-        // to be true for the very next webhook — this is the linkage that decides which tenant a
-        // call belongs to.
+        // to be true for the very next call.
         await _cache.RemoveAsync(CacheKeys.Agent(c.OrganizationId));
     }
 }

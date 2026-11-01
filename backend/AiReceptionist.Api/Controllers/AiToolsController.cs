@@ -9,10 +9,9 @@ using Microsoft.AspNetCore.Mvc;
 namespace AiReceptionist.Api.Controllers;
 
 /// <summary>
-/// Custom-function endpoints invoked by the voice agent DURING live calls (SRS §15, §19) — Retell's,
-/// or the LiveKit agent in /agent, which sends the same {call, name, args} shape. The JSON we return
-/// is read by the LLM and spoken to the caller. Authenticated by the LiveKit agent's X-Agent-Key, or
-/// Retell's ?k= token / X-Retell-Signature.
+/// Custom-function endpoints invoked by the voice agent (the Node worker in /agent) DURING live calls
+/// (SRS §15, §19). The JSON we return is read by the LLM and spoken to the caller. Authenticated by the
+/// agent's X-Agent-Key.
 /// All times spoken to callers are in the tenant's timezone; storage is UTC.
 /// </summary>
 [ApiController]
@@ -27,19 +26,17 @@ public class AiToolsController : ControllerBase
     private readonly INotificationService _notifications;
     private readonly ISettingsRepository _settings;
     private readonly IHolidayRepository _holidays;
-    private readonly IRetellConnectionRepository _connection;
     private readonly ICallEntitlementService _entitlement;
     private readonly IServiceAreaService _serviceArea;
     private readonly IKnowledgeLookupService _lookup;
-    private readonly IHostEnvironment _env;
     private readonly IConfiguration _config;
     private readonly ILogger<AiToolsController> _logger;
 
     public AiToolsController(IAiToolsRepository ai, ICustomerRepository customers,
         IAppointmentRepository appointments, IEmployeeRepository employees,
         INotificationService notifications, ISettingsRepository settings, IHolidayRepository holidays,
-        IRetellConnectionRepository connection, ICallEntitlementService entitlement, IServiceAreaService serviceArea,
-        IKnowledgeLookupService lookup, IHostEnvironment env, IConfiguration config, ILogger<AiToolsController> logger)
+        ICallEntitlementService entitlement, IServiceAreaService serviceArea,
+        IKnowledgeLookupService lookup, IConfiguration config, ILogger<AiToolsController> logger)
     {
         _config = config;
         _entitlement = entitlement;
@@ -52,8 +49,6 @@ public class AiToolsController : ControllerBase
         _notifications = notifications;
         _settings = settings;
         _holidays = holidays;
-        _connection = connection;
-        _env = env;
         _logger = logger;
     }
 
@@ -71,20 +66,12 @@ public class AiToolsController : ControllerBase
         using var reader = new StreamReader(Request.Body);
         var raw = await reader.ReadToEndAsync();
 
-        // The LiveKit agent presents the shared voice-agent secret. Retell's calls are authenticated by
-        // the ?k= token in the registered URL (Retell does not sign custom-function calls); a signature
-        // is still accepted.
-        var fromAgent = VoiceAgentKeyAttribute.Matches(_config, Request.Headers[VoiceAgentKeyAttribute.HeaderName].ToString());
-        var signature = Request.Headers["X-Retell-Signature"].ToString();
-        var token = Request.Query["k"].ToString();
-        var connection = await _connection.GetEffectiveAsync();
-        if (!fromAgent && !RetellSignature.AcceptToolCall(connection.ApiKey, connection.VerifySignature, orgId, raw,
-                signature, token, allowUnverified: _env.IsDevelopment()))
+        // Fails closed: with no secret configured nobody gets in. These endpoints read customer records
+        // and book or cancel appointments for whichever organization the URL names.
+        if (!VoiceAgentKeyAttribute.Matches(_config, Request.Headers[VoiceAgentKeyAttribute.HeaderName].ToString()))
         {
-            _logger.LogWarning(
-                "Rejected AI tool call for org {OrgId} on {Path}: tokenPresent={TokenPresent}, signaturePresent={SigPresent}, agentKeyPresent={AgentKeyPresent}",
-                orgId, Request.Path, !string.IsNullOrWhiteSpace(token), !string.IsNullOrWhiteSpace(signature),
-                Request.Headers.ContainsKey(VoiceAgentKeyAttribute.HeaderName));
+            _logger.LogWarning("Rejected AI tool call for org {OrgId} on {Path}: agentKeyPresent={AgentKeyPresent}",
+                orgId, Request.Path, Request.Headers.ContainsKey(VoiceAgentKeyAttribute.HeaderName));
             return (null, Unauthorized(new { result = "Unauthorized." }));
         }
 
@@ -97,9 +84,9 @@ public class AiToolsController : ControllerBase
         // operator has stopped by hand, one that is on no plan at all or has stopped paying, and one
         // whose free trial has run out — see ICallEntitlementService for why they are one decision.
         //
-        // This is the second line, not the first: the inbound webhook refuses the call before it is
-        // ever set up. It stays because that refusal depends on Retell honouring it, and a call
-        // that is somehow already in progress must still not be able to touch the data.
+        // This is the second line, not the first: the agent reads the same decision as a call starts
+        // and refuses it there. It stays because an account can stop being entitled mid-call, and a
+        // call already in progress must still not be able to touch the data.
         //
         // The refusal is phrased for the agent to say out loud, because this reply is spoken to a
         // live caller — who is a member of the public and has no business hearing about a bill.
@@ -113,10 +100,10 @@ public class AiToolsController : ControllerBase
         }
 
         var root = JsonDocument.Parse(string.IsNullOrWhiteSpace(raw) ? "{}" : raw).RootElement;
-        // Retell wraps parameters in "args"; accept a bare object too for manual testing.
+        // The agent wraps parameters in "args"; accept a bare object too for manual testing.
         var args = root.TryGetProperty("args", out var a) ? a : root;
 
-        // Retell sends the call itself beside the arguments. Its numbers are read here, on the
+        // The agent sends the call itself beside the arguments. Its numbers are read here, on the
         // server, because the model has no way to know the caller's number — asked to use "the one
         // I'm calling from", it used to read out whatever number it could see in its prompt.
         // ToE164 leaves nothing but '+' and digits, so neither can carry anything else along.
@@ -164,7 +151,7 @@ public class AiToolsController : ControllerBase
 
         var agent = await _settings.GetAgentConfigAsync(ctx.Org.Id);
         if (SameNumber(phone, ctx.DialedNumber) || SameNumber(phone, ctx.Org.Phone) ||
-            SameNumber(phone, agent?.TransferNumber) || SameNumber(phone, agent?.RetellPhoneNumber))
+            SameNumber(phone, agent?.TransferNumber) || SameNumber(phone, agent?.PhoneNumber))
             return (null, "That is this business's own number, not the caller's. Never use it for them. Ask whether to " +
                           "use the number they are calling from (send use_caller_number 'true'), or which number to use.");
 
@@ -189,7 +176,7 @@ public class AiToolsController : ControllerBase
 
     /// <summary>Returns a reply for the agent to read, with the tenant's current local date and
     /// time attached to it. Dynamic variables are resolved once, when the call starts, and can be
-    /// lost to a Retell-side fault; this is our own channel and cannot be. Restating the clock on
+    /// lost to a fault at the provider; this is our own channel and cannot be. Restating the clock on
     /// every tool reply re-anchors the agent several times a call, so a long conversation cannot
     /// drift back to the date the model assumes from its training data.</summary>
     private IActionResult Speak(object payload, ToolContext? ctx = null)
@@ -853,7 +840,7 @@ public class AiToolsController : ControllerBase
     /// A fact about the business — a price, a service, the hours, a policy, an FAQ — looked up the
     /// moment a caller asks for it, from the same rows the dashboard edits.
     ///
-    /// This is what stands in for Retell's knowledge base: the prompt carries only a short index of
+    /// This is what stands in for a provider's knowledge base: the prompt carries only a short index of
     /// what is on file, and the detail arrives when it is wanted, two or three entries at a time.
     /// The question is only ever compared against this tenant's own entries in memory — it is not
     /// part of any query — and nothing about any customer is in what it can return.

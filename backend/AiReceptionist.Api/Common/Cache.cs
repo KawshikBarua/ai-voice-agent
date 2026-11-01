@@ -105,12 +105,12 @@ public static class CacheKeys
     /// call tool.</summary>
     public static string Org(int orgId) => $"{Prefix}org:{orgId}";
 
-    /// <summary>Retell agent linkage — read by every webhook and every sync pass.</summary>
+    /// <summary>A tenant's agent settings — read by every call as it starts and ends.</summary>
     public static string Agent(int orgId) => $"{Prefix}agent:{orgId}";
 
-    /// <summary>The platform-wide Retell connection. One row, read on every outbound call. Holds
-    /// the API key, so it lives in the process-local cache only — never in <see cref="ICache"/>.</summary>
-    public const string RetellConnection = Prefix + "retell:connection";
+    /// <summary>The platform-wide LiveKit connection. One row, read on every webhook and sync. Holds
+    /// the API secret, so it lives in the process-local cache only — never in <see cref="ICache"/>.</summary>
+    public const string LiveKitConnection = Prefix + "livekit:connection";
 
     /// <summary>The platform-wide prompt wording. One row, read by every agent sync.</summary>
     public const string PromptTemplate = Prefix + "prompt-template";

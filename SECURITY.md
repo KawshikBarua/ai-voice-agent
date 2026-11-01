@@ -51,7 +51,7 @@ your report so we can assess the exposure. Deliberate collection ends any presum
 
 ## Third-party services
 
-Frontly is built on services it does not control, including Retell AI, Stripe, and its telephony and
+Frontly is built on services it does not control, including LiveKit, Stripe, and its telephony and
 hosting providers. Vulnerabilities in those products belong to their vendors — please report them
 through the vendor's own disclosure programme, not here. Report to us only where Frontly's own
 integration of them is at fault.

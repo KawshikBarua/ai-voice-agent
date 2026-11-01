@@ -6,7 +6,7 @@ using Microsoft.AspNetCore.Mvc;
 namespace AiReceptionist.Api.Controllers;
 
 /// <summary>
-/// Read-only view of the tenant's own Retell agent.
+/// Read-only view of the tenant's own voice agent.
 ///
 /// Connecting, re-syncing and disconnecting are platform operations and live in the separate
 /// super admin console (AiReceptionist.SuperAdmin), which drives them through
@@ -15,15 +15,15 @@ namespace AiReceptionist.Api.Controllers;
 /// create, change or detach it.
 /// </summary>
 [ApiController]
-[Route("api/v1/retell")]
+[Route("api/v1/agent")]
 [Authorize]
-public class RetellController : ControllerBase
+public class AgentStatusController : ControllerBase
 {
     private readonly ISettingsRepository _settings;
-    private readonly IRetellConnectionRepository _connection;
+    private readonly ILiveKitConnectionRepository _connection;
     private readonly ITenantProvider _tenant;
 
-    public RetellController(ISettingsRepository settings, IRetellConnectionRepository connection,
+    public AgentStatusController(ISettingsRepository settings, ILiveKitConnectionRepository connection,
         ITenantProvider tenant)
     {
         _settings = settings;
@@ -31,8 +31,8 @@ public class RetellController : ControllerBase
         _tenant = tenant;
     }
 
-    /// <summary>Connection status for the current tenant's Retell agent. Only booleans, ids and
-    /// timestamps — never the platform credential.</summary>
+    /// <summary>Connection status for the current tenant's agent. Only booleans, ids and timestamps —
+    /// never the platform credential.</summary>
     [HttpGet("status")]
     public async Task<IActionResult> Status()
     {
@@ -41,10 +41,10 @@ public class RetellController : ControllerBase
 
         return Ok(ApiResponse<object>.Ok(new
         {
-            apiKeyConfigured = !string.IsNullOrWhiteSpace(connection.ApiKey),
-            connected = !string.IsNullOrWhiteSpace(agent?.RetellAgentId),
-            retellAgentId = agent?.RetellAgentId,
-            retellPhoneNumber = agent?.RetellPhoneNumber,
+            platformConfigured = connection.IsConfigured,
+            connected = !string.IsNullOrWhiteSpace(agent?.AgentId),
+            agentId = agent?.AgentId,
+            phoneNumber = agent?.PhoneNumber,
             lastSyncedAt = agent?.LastSyncedAt,
         }));
     }

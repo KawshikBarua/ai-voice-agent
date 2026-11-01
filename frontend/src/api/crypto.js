@@ -10,7 +10,7 @@
  * it. It keeps payloads out of proxy logs, devtools and disk caches — TLS is still what protects
  * the connection, and the server keeps its own authentication.
  *
- * Endpoints that machines call (the Retell webhook and live-call tools, the platform endpoints)
+ * Endpoints that machines call (the LiveKit webhook, the voice agent, the platform endpoints)
  * are exempt on the server and never see this.
  */
 

@@ -61,7 +61,7 @@ public static class TenantTime
         }
     }
 
-    /// <summary>The tenant's timezone as an IANA id ("Asia/Dhaka"). Retell's per-call clock
+    /// <summary>The tenant's timezone as an IANA id ("Asia/Dhaka").
     /// placeholder, <c>{{current_time_&lt;id&gt;}}</c>, only understands IANA ids, while Timezone
     /// accepts a Windows id too and a Windows-hosted deployment may well hold one.</summary>
     public static string IanaId(string? timezoneId)

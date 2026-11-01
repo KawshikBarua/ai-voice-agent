@@ -1,15 +1,15 @@
 @model IReadOnlyList<OrganizationRow>
 @{
-    ViewData["Title"] = "Retell AI";
-    var connection = ViewBag.Connection as RetellConnectionStatus;
+    ViewData["Title"] = "LiveKit";
+    var connection = ViewBag.Connection as LiveKitConnectionStatus;
 }
 
 <div class="page-head">
     <div>
-        <h1>Retell AI</h1>
+        <h1>LiveKit</h1>
         <p>
-            One Retell account serves the whole platform. The credential is set here, and each
-            organization's agent is created under it — tenants never see either.
+            One LiveKit project serves the whole platform. The credentials are set here, and each
+            organization's agent is connected under them — tenants never see either.
         </p>
     </div>
 </div>
@@ -17,7 +17,7 @@
 @if (connection is null)
 {
     <div class="banner problem">
-        Could not reach the tenant API, so the Retell connection cannot be read or changed.
+        Could not reach the tenant API, so the LiveKit connection cannot be read or changed.
         Start <span class="mono">AiReceptionist.Api</span> and reload this page.
     </div>
 }
@@ -30,9 +30,9 @@
         @if (connection is not null)
         {
             <div class="kv">
-                <span>API key</span>
+                <span>Credentials</span>
                 <span>
-                    @if (connection.ApiKeyConfigured)
+                    @if (connection.Configured)
                     {
                         <span class="chip ok">Set</span> <span class="mono">@connection.ApiKeyPreview</span>
                     }
@@ -45,60 +45,46 @@
             <div class="kv"><span>Key source</span><span>@(connection.KeySource ?? "—")</span></div>
             <div class="kv"><span>Last changed</span><span>@Display.When(connection.ModifiedAt)</span></div>
 
-            @if (connection.ApiKeyConfigured && connection.KeySource == "configuration")
+            @if (connection.Configured && connection.KeySource == "configuration")
             {
                 <p class="note">
-                    The key is coming from the API's configuration file, not the database. Saving a key
-                    below stores it in the database so it can be rotated without redeploying the API.
-                </p>
-            }
-            @if (!connection.WebhookUsable)
-            {
-                <p class="note">
-                    Retell rejects localhost callback URLs. Expose the API publicly
-                    (<span class="mono">ngrok http 5200</span> or a Cloudflare tunnel) and put that public
-                    URL in the webhook base URL below, otherwise syncs will fail.
+                    The keys are coming from the API's configuration file, not the database. Saving keys
+                    below stores them in the database so they can be rotated without redeploying the API.
                 </p>
             }
 
             <form method="post" asp-action="SaveConnection" style="margin-top:16px;">
                 @Html.AntiForgeryToken()
                 <div class="field">
+                    <label for="Url">Project URL</label>
+                    <input type="text" id="Url" name="Url" value="@connection.Url"
+                           placeholder="wss://your-project.livekit.cloud" />
+                </div>
+                <div class="field">
                     <label for="ApiKey">API key</label>
                     <input type="password" id="ApiKey" name="ApiKey" autocomplete="off"
-                           placeholder="@(connection.ApiKeyConfigured ? "Leave blank to keep the stored key" : "key_…")" />
-                    <div class="help">Only ever written, never shown back.</div>
+                           placeholder="@(connection.Configured ? "Leave blank to keep the stored key" : "API…")" />
                 </div>
                 <div class="field">
-                    <label for="ApiBaseUrl">API base URL</label>
-                    <input type="text" id="ApiBaseUrl" name="ApiBaseUrl" value="@connection.ApiBaseUrl" />
+                    <label for="ApiSecret">API secret</label>
+                    <input type="password" id="ApiSecret" name="ApiSecret" autocomplete="off"
+                           placeholder="@(connection.ApiSecretConfigured ? "Leave blank to keep the stored secret" : "")" />
+                    <div class="help">
+                        Only ever written, never shown back. The agent worker holds its own copy of these
+                        (<span class="mono">agent/.env.local</span>), so give it the same ones when they change.
+                    </div>
                 </div>
                 <div class="field">
-                    <label for="WebhookBaseUrl">Webhook base URL</label>
-                    <input type="text" id="WebhookBaseUrl" name="WebhookBaseUrl" value="@connection.WebhookBaseUrl"
-                           placeholder="https://your-tunnel.example.com" />
-                    <div class="help">Public address of the tenant API. Retell posts call events here.</div>
-                </div>
-                <div class="field">
-                    @{ var selectedVoice = RetellVoices.Resolve(connection.DefaultVoiceId); }
+                    @{ var selectedVoice = AgentVoices.Resolve(connection.DefaultVoiceId); }
                     <label for="DefaultVoiceId">Default voice</label>
                     <select id="DefaultVoiceId" name="DefaultVoiceId">
-                        @foreach (var voice in RetellVoices.All)
+                        @foreach (var voice in AgentVoices.All)
                         {
                             <option value="@voice.Id" selected="@(voice.Id == selectedVoice)">@voice.Label</option>
                         }
                     </select>
-                    <div class="help">
-                        What a tenant gets until they pick their own. All four are Retell platform
-                        voices — expressive mode is on for every tenant and Retell only honours it
-                        for these, so the choice is deliberately closed.
-                    </div>
+                    <div class="help">What a tenant gets until they pick their own.</div>
                 </div>
-                <label class="check">
-                    <input type="checkbox" name="VerifySignature" value="true" checked="@connection.VerifySignature" />
-                    <span>Verify Retell signatures on inbound webhooks and tool calls. Leave this on.</span>
-                </label>
-                <input type="hidden" name="VerifySignature" value="false" />
                 <button class="btn" type="submit">Save connection</button>
             </form>
         }
@@ -107,16 +93,19 @@
     <div class="card">
         <h2>How this works</h2>
         <p class="sub">Order of operations for a new tenant.</p>
-        <div class="kv"><span>1</span><span style="font-weight:400;text-align:left;">Set the platform API key and a public webhook base URL here.</span></div>
-        <div class="kv"><span>2</span><span style="font-weight:400;text-align:left;">Connect the organization below. Its LLM and agent are created from the tenant's knowledge base, services, products and greeting.</span></div>
-        <div class="kv"><span>3</span><span style="font-weight:400;text-align:left;">Buy or import a number in the Retell dashboard and set it on the tenant's AI Agent settings, then Re-sync to bind it.</span></div>
+        <div class="kv"><span>1</span><span style="font-weight:400;text-align:left;">Set the project URL, API key and secret here, and run the agent worker with the same ones.</span></div>
+        <div class="kv"><span>2</span><span style="font-weight:400;text-align:left;">Connect the organization below. Its agent is built from the tenant's knowledge base, services, products and greeting as each call starts.</span></div>
+        <div class="kv"><span>3</span><span style="font-weight:400;text-align:left;">Rent a number in LiveKit Cloud (Telephony → Phone Numbers) and set it on the organization. Saving routes it to the agent.</span></div>
         <div class="kv"><span>4</span><span style="font-weight:400;text-align:left;">Once connected, the only actions available are Re-sync and Disconnect — an organization can never get a second agent.</span></div>
         <p class="note">
-            Tenant edits to the knowledge base, services or settings re-sync automatically in the
-            background. Re-sync here is for forcing it immediately or recovering from a failed sync.
-            It updates the existing agent and knowledge base in place, so it never adds to what is
-            on the Retell account. Connect is the only action that creates them, and it clears out
-            whatever that organization left behind at its last disconnect first.
+            Tenant edits to the knowledge base, services or settings are live on the next call, because
+            the agent reads them as each call starts. Re-sync is for checking the connection and routing
+            the phone number again. It changes nothing else, so it can be pressed as often as you like.
+        </p>
+        <p class="note">
+            In LiveKit Cloud → Settings → Webhooks, point a webhook at this API's public address,
+            <span class="mono">/api/v1/webhooks/livekit</span>. It is what records a phone call, and bills
+            its minutes, if the agent worker is lost mid-call.
         </p>
         <p class="note">
             Every button below acts on its own row only — connecting, re-syncing or disconnecting
@@ -126,21 +115,19 @@
 
     <div class="card">
         <h2>Agent defaults</h2>
-        <p class="sub">Applied to every tenant on their next sync. Not editable per account.</p>
-        <div class="kv"><span>Model</span><span class="mono">gemini-3.0-flash</span></div>
-        <div class="kv"><span>Expressive mode</span><span>On</span></div>
+        <p class="sub">The same for every tenant. Not editable per account.</p>
+        <div class="kv"><span>Speech to text</span><span class="mono">deepgram/nova-3</span></div>
+        <div class="kv"><span>Model</span><span class="mono">google/gemini-3-flash</span></div>
+        <div class="kv"><span>Text to speech</span><span class="mono">deepgram/aura-2</span></div>
         <div class="kv">
             <span>Voices</span>
             <span style="font-weight:400;text-align:left;">
-                @string.Join(", ", RetellVoices.All.Select(v => v.Label))
+                @string.Join(", ", AgentVoices.All.Select(v => v.Label))
             </span>
         </div>
         <p class="note">
             Tenants choose from these four in their own AI Agent settings; the default voice above
-            is what they start on. Anything stored from an earlier voice list is matched by name on
-            the next sync — <span class="mono">11labs-Grace</span> becomes
-            <span class="mono">retell-Grace</span> — and anything with no counterpart falls back to
-            the default.
+            is what they start on.
         </p>
     </div>
 </div>
@@ -186,14 +173,14 @@
                         @if (org.IsAgentConnected)
                         {
                             <span class="chip accent">Connected</span>
-                            <small style="display:block;" class="mono">@org.RetellAgentId</small>
+                            <small style="display:block;" class="mono">@org.AgentId</small>
                         }
                         else
                         {
                             <span class="chip">Not connected</span>
                         }
                     </td>
-                    <td class="mono">@(org.RetellPhoneNumber ?? "—")</td>
+                    <td class="mono">@(org.PhoneNumber ?? "—")</td>
                     <td>@Display.Ago(org.LastSyncedAt)</td>
                     <td class="num">
                         <div class="actions" style="justify-content:flex-end;">
@@ -203,8 +190,12 @@
                                     @Html.AntiForgeryToken()
                                     <button class="btn small" type="submit">Re-sync</button>
                                 </form>
+                                <form class="inline" method="post" asp-action="TestCall" asp-route-orgId="@org.Id" target="_blank">
+                                    @Html.AntiForgeryToken()
+                                    <button class="btn small outline" type="submit">Test call</button>
+                                </form>
                                 <form class="inline" method="post" asp-action="Disconnect" asp-route-orgId="@org.Id"
-                                      onsubmit="return confirm('Disconnect @org.Name from Retell?');">
+                                      onsubmit="return confirm('Disconnect @org.Name?');">
                                     @Html.AntiForgeryToken()
                                     <button class="btn small danger" type="submit">Disconnect</button>
                                 </form>
@@ -214,7 +205,7 @@
                                 <form class="inline" method="post" asp-action="Connect" asp-route-orgId="@org.Id">
                                     @Html.AntiForgeryToken()
                                     <button class="btn small" type="submit"
-                                            disabled="@(connection?.ApiKeyConfigured != true)">Connect</button>
+                                            disabled="@(connection?.Configured != true)">Connect</button>
                                 </form>
                             }
                         </div>

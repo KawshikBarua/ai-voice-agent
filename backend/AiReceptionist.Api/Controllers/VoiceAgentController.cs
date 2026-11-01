@@ -8,53 +8,50 @@ using Microsoft.AspNetCore.Mvc;
 
 namespace AiReceptionist.Api.Controllers;
 
+/// <summary>What the voice agent knows about a call once it has ended. Times are Unix milliseconds.</summary>
+public record CallReport(string? CallId, string? FromNumber, bool WebCall, long StartedAtMs, long EndedAtMs,
+    bool Transferred, string? Transcript, string? Summary, string? RecordingUrl);
+
 /// <summary>
 /// The API side of the LiveKit voice agent (the Node worker in /agent).
 ///
-/// Nothing is pushed to LiveKit ahead of a call the way Retell's LLM and agent are synced. The agent
-/// asks for the tenant's whole call — prompt, stages, tools, voice, greeting, and whether it may answer
-/// at all — when a call starts, so an edit in the dashboard is live on the very next call and there is
-/// no remote copy to drift. Its tools then call back into <see cref="AiToolsController"/>, the same
-/// endpoints Retell uses.
+/// Nothing is pushed to LiveKit ahead of a call. The agent asks for the tenant's whole call — prompt,
+/// stages, tools, voice, greeting, and whether it may answer at all — when a call starts, so an edit in
+/// the dashboard is live on the very next call and there is no remote copy to drift. Its tools then call
+/// back into <see cref="AiToolsController"/>, and it reports the finished call here.
 /// </summary>
 [ApiController]
 [Route("api/v1/voice")]
 [AllowAnonymous]
 public class VoiceAgentController : ControllerBase
 {
-    /// <summary>The Deepgram Aura-2 voice each platform voice is answered in, until tenants pick from
-    /// LiveKit's own voices. Closest match by gender and register.</summary>
-    private static readonly Dictionary<string, string> AuraVoices = new(StringComparer.OrdinalIgnoreCase)
-    {
-        [RetellVoices.Grace.Id] = "athena",
-        [RetellVoices.Ashley.Id] = "thalia",
-        [RetellVoices.Chloe.Id] = "andromeda",
-        [RetellVoices.Nico.Id] = "odysseus",
-    };
-
     private readonly ISettingsRepository _settings;
     private readonly IPromptBuilderService _prompts;
     private readonly IBusinessLocationRepository _locations;
     private readonly ICallEntitlementService _entitlement;
+    private readonly ICallRecorder _recorder;
+    private readonly ILiveKitConnectionRepository _connection;
     private readonly IConfiguration _config;
     private readonly ILogger<VoiceAgentController> _logger;
 
     public VoiceAgentController(ISettingsRepository settings, IPromptBuilderService prompts,
-        IBusinessLocationRepository locations, ICallEntitlementService entitlement, IConfiguration config,
-        ILogger<VoiceAgentController> logger)
+        IBusinessLocationRepository locations, ICallEntitlementService entitlement, ICallRecorder recorder,
+        ILiveKitConnectionRepository connection, IConfiguration config, ILogger<VoiceAgentController> logger)
     {
         _settings = settings;
         _prompts = prompts;
         _locations = locations;
         _entitlement = entitlement;
+        _recorder = recorder;
+        _connection = connection;
         _config = config;
         _logger = logger;
     }
 
     /// <summary>
-    /// Everything the agent needs to answer one call for this organization. Built from the same
-    /// <see cref="CallFlowBuilder"/> that Retell's agents are built from, so both platforms run the
-    /// same stages, tools and wording while tenants move across.
+    /// Everything the agent needs to answer one call for this organization. Not found for one whose
+    /// agent has not been connected from the super admin console, which the agent treats as a number
+    /// that is not in service.
     ///
     /// Answers for an organization that is not entitled to calls too, with <c>allowed</c> false: the
     /// agent then says the refusal and hangs up, instead of failing in a way the caller hears as
@@ -67,7 +64,10 @@ public class VoiceAgentController : ControllerBase
         var org = await _settings.GetOrganizationAsync(orgId);
         if (org is null) return NotFound(new { error = "Unknown organization." });
 
-        var agent = await _settings.GetAgentConfigAsync(orgId) ?? new Domain.AgentConfig { OrganizationId = orgId };
+        var agent = await _settings.GetAgentConfigAsync(orgId);
+        if (string.IsNullOrWhiteSpace(agent?.AgentId))
+            return NotFound(new { error = "This organization's agent is not connected." });
+
         var entitlement = await _entitlement.EvaluateAsync(orgId);
         if (!entitlement.IsAllowed)
             _logger.LogWarning("Voice agent config for organization {OrgId} says refuse: {Reason}.",
@@ -95,7 +95,7 @@ public class VoiceAgentController : ControllerBase
                 stt = _config["LiveKit:Stt"] ?? "deepgram/nova-3",
                 llm = _config["LiveKit:Llm"] ?? "google/gemini-3-flash",
                 tts = _config["LiveKit:Tts"] ?? "deepgram/aura-2",
-                voice = AuraVoices.GetValueOrDefault(RetellVoices.Resolve(agent.Voice), "athena"),
+                voice = AgentVoices.Find(agent.Voice, (await _connection.GetEffectiveAsync()).DefaultVoiceId).TtsVoice,
             },
             generalPrompt = prompt.General,
             startStage = AgentStates.Triage,
@@ -140,7 +140,7 @@ public class VoiceAgentController : ControllerBase
         if (dialed is null) return BadRequest(new { error = "Give the dialled number in international format." });
 
         // No organization is excluded: every live organization's number is a candidate.
-        var orgId = await _settings.FindOrganizationByRetellPhoneNumberAsync(dialed, excludeOrgId: 0);
+        var orgId = await _settings.FindOrganizationByPhoneNumberAsync(dialed, excludeOrgId: 0);
         if (orgId is null)
         {
             _logger.LogWarning("A call to {Number} reached the voice agent, but no organization has that number.", dialed);
@@ -148,6 +148,37 @@ public class VoiceAgentController : ControllerBase
         }
 
         return await GetAgentConfig(orgId.Value);
+    }
+
+    /// <summary>
+    /// The agent's report of a call that has just ended: what history and billed minutes are built
+    /// from. LiveKit's webhook records the same call if this never arrives (see
+    /// <see cref="LiveKitWebhookController"/>), and either can be first.
+    /// </summary>
+    [HttpPost("agent/{orgId:int}/calls")]
+    [VoiceAgentKey]
+    public async Task<IActionResult> ReportCall(int orgId, CallReport report)
+    {
+        if (string.IsNullOrWhiteSpace(report.CallId))
+            return BadRequest(new { error = "The report names no call." });
+        if (await _settings.GetOrganizationAsync(orgId) is null)
+            return NotFound(new { error = "Unknown organization." });
+
+        await _recorder.RecordAsync(orgId, new CallReading
+        {
+            CallId = report.CallId,
+            FromNumber = report.WebCall ? "web-call" : PhoneUtil.Normalize(report.FromNumber),
+            StartedAtUtc = report.StartedAtMs > 0
+                ? DateTimeOffset.FromUnixTimeMilliseconds(report.StartedAtMs).UtcDateTime
+                : DateTime.UtcNow,
+            DurationSeconds = CallDuration.Resolve(report.StartedAtMs, report.EndedAtMs),
+            Status = report.Transferred ? "Transferred" : "Completed",
+            Transcript = string.IsNullOrWhiteSpace(report.Transcript) ? null : report.Transcript,
+            Summary = string.IsNullOrWhiteSpace(report.Summary) ? null : report.Summary,
+            RecordingUrl = string.IsNullOrWhiteSpace(report.RecordingUrl) ? null : report.RecordingUrl,
+        });
+
+        return Ok(new { recorded = true });
     }
 
     /// <summary>
@@ -159,18 +190,21 @@ public class VoiceAgentController : ControllerBase
     [PlatformKey]
     public async Task<IActionResult> CreateTestSession(int orgId)
     {
-        var url = _config["LiveKit:Url"];
-        var apiKey = _config["LiveKit:ApiKey"];
-        var apiSecret = _config["LiveKit:ApiSecret"];
-        if (string.IsNullOrWhiteSpace(url) || string.IsNullOrWhiteSpace(apiKey) || string.IsNullOrWhiteSpace(apiSecret))
+        var connection = await _connection.GetEffectiveAsync();
+        if (!connection.IsConfigured)
             return StatusCode(StatusCodes.Status503ServiceUnavailable, ApiResponse<object>.Fail(
-                "LiveKit is not configured. Set LiveKit:Url, LiveKit:ApiKey and LiveKit:ApiSecret in appsettings.Local.json."));
+                "LiveKit is not connected. Set the project URL, API key and API secret on the LiveKit screen."));
 
         if (await _settings.GetOrganizationAsync(orgId) is null)
             return NotFound(ApiResponse<object>.Fail("Organization not found."));
 
+        if (string.IsNullOrWhiteSpace((await _settings.GetAgentConfigAsync(orgId))?.AgentId))
+            return BadRequest(ApiResponse<object>.Fail("Connect this organization's agent first."));
+
+        var url = connection.Url!;
+
         var room = $"test-org{orgId}-{Guid.NewGuid():N}"[..24];
-        var token = LiveKitToken.ForRoomWithAgent(apiKey, apiSecret, room, identity: $"tester-{room}",
+        var token = LiveKitToken.ForRoomWithAgent(connection.ApiKey!, connection.ApiSecret!, room, identity: $"tester-{room}",
             displayName: "Test caller", lifetime: TimeSpan.FromMinutes(30),
             agentName: _config["LiveKit:AgentName"] ?? "frontly-receptionist",
             agentMetadata: JsonSerializer.Serialize(new { orgId }));

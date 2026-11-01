@@ -2,7 +2,7 @@ namespace AiReceptionist.Api.Common;
 
 /// <summary>Builds the system-generated agent greeting. Tenants do not author this — it is
 /// derived from the organization's name so every AI introduces the business by name.
-/// Shared by the settings repository (what gets stored) and the Retell sync (what gets
+/// Shared by the settings repository (what gets stored) and the agent's call config (what gets
 /// pushed as the agent's begin_message) so the two can never drift apart.
 ///
 /// It is the first thing a caller hears, so it is written the way a receptionist actually

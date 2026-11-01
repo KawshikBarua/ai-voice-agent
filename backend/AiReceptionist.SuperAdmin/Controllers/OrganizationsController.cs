@@ -54,7 +54,7 @@ public class OrganizationsController : PlatformControllerBase
         var organization = await _organizations.GetAsync(id);
         if (organization is null) return NotFound();
 
-        var connection = await _api.GetRetellConnectionAsync();
+        var connection = await _api.GetLiveKitConnectionAsync();
 
         return View(new OrganizationDetailViewModel
         {
@@ -69,7 +69,7 @@ public class OrganizationsController : PlatformControllerBase
             RecentCalls = await _organizations.RecentCallsAsync(id),
             RecentAppointments = await _organizations.RecentAppointmentsAsync(id),
             CallsPerMonth = await _organizations.CallsPerMonthAsync(id, DateTime.UtcNow.Year),
-            RetellApiKeyConfigured = connection?.ApiKeyConfigured ?? false,
+            LiveKitConfigured = connection?.Configured ?? false,
         });
     }
 

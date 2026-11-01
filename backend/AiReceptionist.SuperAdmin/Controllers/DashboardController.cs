@@ -27,9 +27,9 @@ public class DashboardController : PlatformControllerBase
         var organizations = await _organizations.ListAsync();
         var collected30d = await _billing.CollectedSinceAsync(DateTime.UtcNow.AddDays(-30));
 
-        // The console stays usable when the tenant API is down — only the Retell key indicator
+        // The console stays usable when the tenant API is down — only the LiveKit indicator
         // is unknown, and that is a strictly better outcome than a dead dashboard.
-        var connection = await _api.GetRetellConnectionAsync();
+        var connection = await _api.GetLiveKitConnectionAsync();
 
         return View(new DashboardViewModel
         {
@@ -46,7 +46,7 @@ public class DashboardController : PlatformControllerBase
                 TotalCalls = organizations.Sum(o => o.TotalCalls),
                 Calls30d = organizations.Sum(o => o.Calls30d),
                 TotalAppointments = organizations.Sum(o => o.AppointmentCount),
-                RetellApiKeyConfigured = connection?.ApiKeyConfigured ?? false,
+                LiveKitConfigured = connection?.Configured ?? false,
             },
         });
     }

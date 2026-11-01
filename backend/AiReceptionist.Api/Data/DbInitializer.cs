@@ -22,6 +22,11 @@ public static class DbInitializer
         using var db = new SqlConnection(aidbCs);
         db.Execute(Schema);
 
+        // Before anything below reads the columns under their new names. Each statement is its own
+        // batch, because SQL Server resolves column names when a batch is compiled.
+        foreach (var statement in LiveKitMigrationStatements)
+            db.Execute(statement);
+
         // Billing: subscriptions, tiers, Stripe linkage, closed usage periods and mirrored
         // invoices. Nominally the super admin console's territory, but this API serves the Stripe
         // webhook and the tenant billing page, so it cannot wait for the console to have started.
@@ -44,26 +49,25 @@ public static class DbInitializer
         // One-time cleanup: canonicalize stored phone numbers (idempotent).
         db.Execute("UPDATE Customers SET Phone = REPLACE(REPLACE(REPLACE(REPLACE(Phone,' ',''),'-',''),'(',''),')','') WHERE Phone LIKE '%[ ()-]%'");
 
-        // Seed the single central Retell connection from appsettings on first run, so an
+        // Seed the single central LiveKit connection from appsettings on first run, so an
         // existing appsettings-based setup migrates into the DB with no manual step.
-        var hasConnection = db.ExecuteScalar<int>("SELECT COUNT(*) FROM RetellConnection");
+        var hasConnection = db.ExecuteScalar<int>("SELECT COUNT(*) FROM LiveKitConnection");
         if (hasConnection == 0)
         {
             db.Execute(@"
-                INSERT INTO RetellConnection (ApiKey, ApiBaseUrl, WebhookBaseUrl, DefaultVoiceId, VerifySignature)
-                VALUES (@ApiKey, @ApiBaseUrl, @WebhookBaseUrl, @DefaultVoiceId, @VerifySignature);",
+                INSERT INTO LiveKitConnection (Url, ApiKey, ApiSecret, DefaultVoiceId)
+                VALUES (@Url, @ApiKey, @ApiSecret, @DefaultVoiceId);",
                 new
                 {
-                    ApiKey = configuration["Retell:ApiKey"],
-                    ApiBaseUrl = configuration["Retell:ApiBaseUrl"] ?? "https://api.retellai.com",
-                    WebhookBaseUrl = configuration["Retell:WebhookBaseUrl"],
-                    DefaultVoiceId = configuration["Retell:DefaultVoiceId"],
-                    VerifySignature = configuration.GetValue("Retell:VerifySignature", true),
+                    Url = configuration["LiveKit:Url"],
+                    ApiKey = configuration["LiveKit:ApiKey"],
+                    ApiSecret = configuration["LiveKit:ApiSecret"],
+                    DefaultVoiceId = configuration["LiveKit:DefaultVoiceId"],
                 });
-            logger.LogInformation("Seeded central Retell connection from appsettings.");
+            logger.LogInformation("Seeded central LiveKit connection from appsettings.");
         }
 
-        // Ensure a SuperAdmin exists (platform operator; sees the Retell connection panel).
+        // Ensure a SuperAdmin exists (platform operator).
         var superAdmins = db.ExecuteScalar<int>("SELECT COUNT(*) FROM Users WHERE Role='SuperAdmin' AND IsDeleted=0");
         var firstOrgId = db.ExecuteScalar<int?>("SELECT TOP 1 Id FROM Organizations ORDER BY Id");
         if (superAdmins == 0 && firstOrgId.HasValue)
@@ -81,7 +85,7 @@ public static class DbInitializer
     }
 
     /// <summary>The demo accounts' passwords are in this repository, which is fine on localhost and
-    /// an open door on any public URL — the SuperAdmin one can read and replace the Retell key. A
+    /// an open door on any public URL — the SuperAdmin one can read and replace the LiveKit keys. A
     /// hosted copy sets its own; everywhere else keeps the documented defaults.</summary>
     private static string SeedPassword(IConfiguration configuration, string key, string fallback) =>
         configuration[key] is { Length: > 0 } configured ? configured : fallback;
@@ -147,7 +151,7 @@ public static class DbInitializer
             (@orgId, 'EmergencyRule', 'Emergencies', 'For medical emergencies, always advise the caller to hang up and dial 911.', 4);
 
             INSERT INTO AgentConfig (OrganizationId, Voice, Language, Greeting, TransferNumber, Enabled, EnabledToolsJson) VALUES
-            (@orgId, 'retell-Grace', 'en-US',
+            (@orgId, 'aura-athena', 'en-US',
              N'Hi, thanks for calling Demo Clinic — you''re through to our AI assistant. How can I help?',
              '+1 555 010 0199', 1, '[""book_appointment"",""cancel_appointment"",""reschedule_appointment"",""quote_price"",""transfer_call""]');",
             new { orgId });
@@ -272,6 +276,55 @@ public static class DbInitializer
     }
 
     /// <summary>
+    /// Brings a database from the Retell days onto the LiveKit names. All idempotent, and a database
+    /// created fresh already has the new shape, so each one does nothing there.
+    ///
+    /// Nothing is dropped. The old Retell id columns and the RetellConnection row stay where they are,
+    /// unread, as the record of what still exists on the Retell account; removing them is a separate,
+    /// deliberate act once that account is closed.
+    /// </summary>
+    private static readonly string[] LiveKitMigrationStatements =
+    [
+        // The unique index filters on this column, which is what SQL Server will not rename under it.
+        // It is rebuilt under the new name by CallMeteringStatements.
+        """
+        IF COL_LENGTH('CallLogs','RetellCallId') IS NOT NULL AND COL_LENGTH('CallLogs','ExternalCallId') IS NULL
+        BEGIN
+            IF EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'UX_CallLogs_Org_RetellCallId')
+                DROP INDEX UX_CallLogs_Org_RetellCallId ON CallLogs;
+            EXEC sp_rename 'CallLogs.RetellCallId', 'ExternalCallId', 'COLUMN';
+        END
+        """,
+        """
+        IF COL_LENGTH('AgentConfig','RetellPhoneNumber') IS NOT NULL AND COL_LENGTH('AgentConfig','PhoneNumber') IS NULL
+            EXEC sp_rename 'AgentConfig.RetellPhoneNumber', 'PhoneNumber', 'COLUMN';
+        """,
+
+        // Whoever was connected stays connected. Only when the column is first added: after that a
+        // null means the operator disconnected them, which a restart must not undo.
+        """
+        IF COL_LENGTH('AgentConfig','AgentId') IS NULL
+        BEGIN
+            ALTER TABLE AgentConfig ADD AgentId NVARCHAR(100) NULL;
+            IF COL_LENGTH('AgentConfig','RetellAgentId') IS NOT NULL
+                EXEC('UPDATE AgentConfig SET AgentId = CONCAT(''frontly-org-'', OrganizationId) WHERE RetellAgentId IS NOT NULL');
+        END
+        """,
+
+        // Each tenant keeps the closest match to the voice their callers know.
+        """
+        UPDATE AgentConfig SET Voice = CASE
+                WHEN Voice = 'Grace' OR Voice LIKE '%-Grace' THEN 'aura-athena'
+                WHEN Voice = 'Ashley' OR Voice LIKE '%-Ashley' THEN 'aura-thalia'
+                WHEN Voice = 'Chloe' OR Voice LIKE '%-Chloe' THEN 'aura-andromeda'
+                WHEN Voice = 'Nico' OR Voice LIKE '%-Nico' THEN 'aura-odysseus'
+                ELSE Voice END
+        WHERE Voice = 'Grace' OR Voice LIKE '%-Grace' OR Voice = 'Ashley' OR Voice LIKE '%-Ashley'
+           OR Voice = 'Chloe' OR Voice LIKE '%-Chloe' OR Voice = 'Nico' OR Voice LIKE '%-Nico';
+        """,
+    ];
+
+    /// <summary>
     /// What makes a call's minutes countable exactly once.
     ///
     /// Separate statements rather than one batch, for the usual reason: a column added by an
@@ -295,34 +348,33 @@ public static class DbInitializer
         FROM CallLogs cl
         JOIN (
             SELECT Id, ROW_NUMBER() OVER (
-                       PARTITION BY OrganizationId, RetellCallId ORDER BY Id) AS Seq
+                       PARTITION BY OrganizationId, ExternalCallId ORDER BY Id) AS Seq
             FROM CallLogs
-            WHERE RetellCallId IS NOT NULL AND IsDeleted = 0
+            WHERE ExternalCallId IS NOT NULL AND IsDeleted = 0
         ) ranked ON ranked.Id = cl.Id
         WHERE ranked.Seq > 1;
         """,
 
-        // Retell retries a webhook until it is acknowledged, and two deliveries of the same
-        // call_ended can be in flight at once. Deduplication was a read-then-insert with nothing
-        // behind it, so both could pass the existence check and both insert — and the customer was
-        // billed for the call twice. This is the guard the Stripe payment path already has
-        // (UX_OrgPayments_StripeInvoice); it was simply never carried across to calls.
+        // The agent's report and LiveKit's webhook both describe the same call, and can be in flight
+        // at once. Deduplication is a read-then-insert, so both can pass the existence check and both
+        // insert — and the customer would be billed for the call twice. This is the guard the Stripe
+        // payment path already has (UX_OrgPayments_StripeInvoice).
         //
-        // Filtered to match what the application calls a duplicate exactly: RetellCallId is null
-        // for anything Retell did not create, and a soft-deleted row must not block the same call
-        // being recorded again. Keyed on the organization too — the id is only unique within one.
+        // Filtered to match what the application calls a duplicate exactly: ExternalCallId is null
+        // for anything the voice platform did not create, and a soft-deleted row must not block the
+        // same call being recorded again. Keyed on the organization too — the id is only unique within one.
         """
-        IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'UX_CallLogs_Org_RetellCallId')
-        CREATE UNIQUE INDEX UX_CallLogs_Org_RetellCallId
-        ON CallLogs (OrganizationId, RetellCallId)
-        WHERE RetellCallId IS NOT NULL AND IsDeleted = 0;
+        IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'UX_CallLogs_Org_ExternalCallId')
+        CREATE UNIQUE INDEX UX_CallLogs_Org_ExternalCallId
+        ON CallLogs (OrganizationId, ExternalCallId)
+        WHERE ExternalCallId IS NOT NULL AND IsDeleted = 0;
         """,
 
         // The billing period a call's minutes were counted into, named by that period's end.
         //
         // Minutes used to be totalled purely by StartedAt falling inside the window being closed,
         // which silently lost any row that arrived after that close had run: a call still in
-        // progress at a period boundary, or a batch backfilled from Retell long afterwards. The
+        // progress at a period boundary, or a batch recorded long afterwards. The
         // unique index on (OrganizationId, PeriodEnd) then made every re-close a no-op, so those
         // minutes were never billed to anybody.
         //
@@ -631,7 +683,7 @@ CREATE TABLE CallLogs (
     Id INT IDENTITY PRIMARY KEY,
     OrganizationId INT NOT NULL REFERENCES Organizations(Id),
     CustomerId INT NULL REFERENCES Customers(Id),
-    RetellCallId NVARCHAR(100) NULL,
+    ExternalCallId NVARCHAR(100) NULL,
     FromNumber NVARCHAR(50) NOT NULL,
     Direction NVARCHAR(20) NOT NULL DEFAULT 'Inbound',
     Status NVARCHAR(30) NOT NULL DEFAULT 'Completed',
@@ -749,33 +801,19 @@ IF OBJECT_ID('AgentConfig') IS NULL
 CREATE TABLE AgentConfig (
     Id INT IDENTITY PRIMARY KEY,
     OrganizationId INT NOT NULL UNIQUE REFERENCES Organizations(Id),
-    Voice NVARCHAR(100) NOT NULL DEFAULT 'retell-Grace',
+    Voice NVARCHAR(100) NOT NULL DEFAULT 'aura-athena',
     Language NVARCHAR(20) NOT NULL DEFAULT 'en-US',
     Greeting NVARCHAR(1000) NOT NULL DEFAULT '',
     TransferNumber NVARCHAR(50) NULL,
-    RetellAgentId NVARCHAR(100) NULL,
-    RetellLlmId NVARCHAR(100) NULL,
-    RetellPhoneNumber NVARCHAR(50) NULL,
+    AgentId NVARCHAR(100) NULL,
+    PhoneNumber NVARCHAR(50) NULL,
     LastSyncedAt DATETIME2 NULL,
     Enabled BIT NOT NULL DEFAULT 1,
     EnabledToolsJson NVARCHAR(MAX) NOT NULL DEFAULT '[]',
     ModifiedAt DATETIME2 NULL
 );
 
--- Upgrade path for databases created before the Retell integration
-IF COL_LENGTH('AgentConfig','RetellLlmId') IS NULL ALTER TABLE AgentConfig ADD RetellLlmId NVARCHAR(100) NULL;
-IF COL_LENGTH('AgentConfig','RetellKnowledgeBaseId') IS NULL ALTER TABLE AgentConfig ADD RetellKnowledgeBaseId NVARCHAR(100) NULL;
-IF COL_LENGTH('AgentConfig','RetellPhoneNumber') IS NULL ALTER TABLE AgentConfig ADD RetellPhoneNumber NVARCHAR(50) NULL;
 IF COL_LENGTH('AgentConfig','LastSyncedAt') IS NULL ALTER TABLE AgentConfig ADD LastSyncedAt DATETIME2 NULL;
-
--- Retell ids a disconnect detached but did not delete, so the next connect can clean them up.
-IF COL_LENGTH('AgentConfig','DetachedRetellAgentId') IS NULL ALTER TABLE AgentConfig ADD DetachedRetellAgentId NVARCHAR(100) NULL;
-IF COL_LENGTH('AgentConfig','DetachedRetellLlmId') IS NULL ALTER TABLE AgentConfig ADD DetachedRetellLlmId NVARCHAR(100) NULL;
-IF COL_LENGTH('AgentConfig','DetachedRetellKnowledgeBaseId') IS NULL ALTER TABLE AgentConfig ADD DetachedRetellKnowledgeBaseId NVARCHAR(100) NULL;
-
--- Retell is retiring multi-prompt LLMs; an agent moved onto a conversation flow keeps its id here.
-IF COL_LENGTH('AgentConfig','RetellConversationFlowId') IS NULL ALTER TABLE AgentConfig ADD RetellConversationFlowId NVARCHAR(100) NULL;
-IF COL_LENGTH('AgentConfig','DetachedRetellConversationFlowId') IS NULL ALTER TABLE AgentConfig ADD DetachedRetellConversationFlowId NVARCHAR(100) NULL;
 
 IF OBJECT_ID('TimelineEvents') IS NULL
 CREATE TABLE TimelineEvents (
@@ -800,16 +838,15 @@ CREATE TABLE AuditLogs (
     CreatedAt DATETIME2 NOT NULL DEFAULT GETUTCDATE()
 );
 
--- Single platform-wide Retell connection (one shared account for every tenant).
--- Managed centrally by SuperAdmin; empty fields fall back to appsettings (Retell:*).
-IF OBJECT_ID('RetellConnection') IS NULL
-CREATE TABLE RetellConnection (
+-- Single platform-wide LiveKit connection (one project for every tenant).
+-- Managed centrally by SuperAdmin; empty fields fall back to appsettings (LiveKit:*).
+IF OBJECT_ID('LiveKitConnection') IS NULL
+CREATE TABLE LiveKitConnection (
     Id INT IDENTITY PRIMARY KEY,
+    Url NVARCHAR(300) NULL,
     ApiKey NVARCHAR(300) NULL,
-    ApiBaseUrl NVARCHAR(300) NOT NULL DEFAULT 'https://api.retellai.com',
-    WebhookBaseUrl NVARCHAR(500) NULL,
+    ApiSecret NVARCHAR(300) NULL,
     DefaultVoiceId NVARCHAR(100) NULL,
-    VerifySignature BIT NOT NULL DEFAULT 1,
     ModifiedAt DATETIME2 NULL,
     ModifiedByUserId INT NULL
 );

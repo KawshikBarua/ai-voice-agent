@@ -1,7 +1,7 @@
 // The receptionist as LiveKit agents: one agent per stage of the call (triage, scheduling, booking,
 // an existing booking), each with the tenant's prompt for that stage and only the tools it needs.
 // Moving between stages is a handoff the model makes by calling a go_to_<stage> tool, worded with
-// the same conditions as the stage edges Retell's agents use — both come from the API's
+// the stage edges the API's call flow defines — both come from the API's
 // CallFlowBuilder.
 
 import { llm, voice } from '@livekit/agents';
@@ -11,6 +11,8 @@ import { type AgentConfig, type CallInfo, type ToolConfig, callTool } from './fr
  * transferring it. */
 export interface CallControls {
   call: CallInfo;
+  /** Whether the caller was handed to a person: how the call is filed once it ends. */
+  transferred: boolean;
   /** Hangs up once the agent has finished what it is saying. */
   endCall(): void;
   /** Hands the caller to a person; resolves to what the model should be told. */
@@ -19,7 +21,7 @@ export interface CallControls {
 
 /**
  * The agent for one stage of the call. The tenant's general prompt applies in every stage, with the
- * stage's own prompt after it, as Retell's general prompt and state prompts do.
+ * stage's own prompt after it, so the general prompt stays in force at every stage.
  *
  * `history` is the conversation so far, carried across a handoff so the new stage knows what the
  * caller already said; on entering, the stage answers the request that moved the call along. That
@@ -96,7 +98,7 @@ function functionTool(tool: ToolConfig, controls: CallControls) {
       return llm.tool({
         name: tool.name,
         // Without this the model says goodbye and leaves the line open. Added here rather than in
-        // the API's wording so Retell's agents, which end calls on their own, are unaffected.
+        // the agent's own rule rather than the API's wording.
         description: `${tool.description} Call it in the same turn as your goodbye; saying goodbye alone does not end the call.`,
         // Returns nothing: a tool with no output asks for no follow-up reply, and the goodbye was
         // said in the same turn. Asking for one made the agent say goodbye twice.

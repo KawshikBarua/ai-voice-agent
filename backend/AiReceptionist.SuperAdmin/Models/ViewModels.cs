@@ -52,8 +52,8 @@ public class OrganizationRow
     public int TransferredCalls { get; set; }
     public DateTime? LastCallAt { get; set; }
 
-    public string? RetellAgentId { get; set; }
-    public string? RetellPhoneNumber { get; set; }
+    public string? AgentId { get; set; }
+    public string? PhoneNumber { get; set; }
     public DateTime? LastSyncedAt { get; set; }
     public bool AgentEnabled { get; set; }
 
@@ -87,7 +87,7 @@ public class OrganizationRow
     /// SubscriptionRecord.HasPlan in the shared billing code.</summary>
     public bool HasPlan => PlanId is > 0 || SubscriptionAmount > 0 || IncludedMinutes > 0;
 
-    public bool IsAgentConnected => !string.IsNullOrWhiteSpace(RetellAgentId);
+    public bool IsAgentConnected => !string.IsNullOrWhiteSpace(AgentId);
     public bool HasSubscription => CurrentPeriodEnd.HasValue;
 
     /// <summary>Stripe is collecting for this organization rather than the operator chasing it.</summary>
@@ -137,7 +137,7 @@ public class PlatformSummary
     public int TotalCalls { get; set; }
     public int Calls30d { get; set; }
     public int TotalAppointments { get; set; }
-    public bool RetellApiKeyConfigured { get; set; }
+    public bool LiveKitConfigured { get; set; }
 }
 
 public class DashboardViewModel
@@ -203,7 +203,7 @@ public class OrganizationDetailViewModel
     public IReadOnlyList<CallRow> RecentCalls { get; set; } = [];
     public IReadOnlyList<AppointmentRow> RecentAppointments { get; set; } = [];
     public IReadOnlyList<MonthlyPoint> CallsPerMonth { get; set; } = [];
-    public bool RetellApiKeyConfigured { get; set; }
+    public bool LiveKitConfigured { get; set; }
 
     /// <summary>Twelve months of call volume, zero-filled, for the sparkline.</summary>
     public IEnumerable<int> CallSeries =>
@@ -327,14 +327,14 @@ public class NewAccountInput
     public string Role { get; set; } = AccountRoles.OrgAdmin;
 }
 
-public class RetellConnectionInput
+public class LiveKitConnectionInput
 {
-    /// <summary>Blank means "keep the stored key" so URLs can be edited without re-entering it.</summary>
+    public string? Url { get; set; }
+    /// <summary>Blank means "keep the stored key" so the URL can be edited without re-entering it.</summary>
     public string? ApiKey { get; set; }
-    public string? ApiBaseUrl { get; set; }
-    public string? WebhookBaseUrl { get; set; }
+    /// <summary>Blank means "keep the stored secret", for the same reason.</summary>
+    public string? ApiSecret { get; set; }
     public string? DefaultVoiceId { get; set; }
-    public bool VerifySignature { get; set; } = true;
 }
 
 /// <summary>The prompt wording as submitted from the editor. Every section is sent, whether it was
@@ -355,7 +355,7 @@ public class AgentNumbersInput
 {
     public int OrganizationId { get; set; }
     public string? TransferNumber { get; set; }
-    public string? RetellPhoneNumber { get; set; }
+    public string? PhoneNumber { get; set; }
 }
 
 public class SubscriptionInput

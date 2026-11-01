@@ -16,14 +16,14 @@ namespace AiReceptionist.Api.Middleware;
 /// page can read it. This is defence against payloads sitting readable in proxy logs, browser
 /// devtools and disk caches — not a substitute for TLS, which still carries everything.
 ///
-/// Machine-to-machine callers are excluded by path, so Retell's webhook and live-call tools keep
-/// posting plain JSON with their existing HMAC signature over the raw body — a body this middleware
-/// must therefore never rewrite.
+/// Machine-to-machine callers are excluded by path, so LiveKit's webhook keeps posting plain JSON with
+/// its signature over the raw body — a body this middleware must therefore never rewrite — and the
+/// voice agent keeps posting plain JSON to its tools.
 /// </summary>
 public class PayloadEncryptionMiddleware
 {
-    /// <summary>Callers that are not the web app. Retell signs the raw body, the LiveKit voice agent
-    /// and the super admin console authenticate with shared keys, and the handshake itself has to be
+    /// <summary>Callers that are not the web app. LiveKit signs the raw body, the voice agent and the
+    /// super admin console authenticate with shared keys, and the handshake itself has to be
     /// readable.</summary>
     private static readonly string[] ExemptPrefixes =
     [

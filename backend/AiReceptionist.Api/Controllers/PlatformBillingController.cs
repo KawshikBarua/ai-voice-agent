@@ -25,7 +25,7 @@ public record SendInvoiceRequest(int DaysUntilDue, bool IncludePlanCharge);
 /// Billing administration for the super admin console: the tier catalogue, what each organization
 /// is on, and the Stripe actions that go with it.
 ///
-/// It lives here, alongside the Stripe gateway and the webhook, for the same reason Retell agent
+/// It lives here, alongside the Stripe gateway and the webhook, for the same reason voice agent
 /// creation does: one implementation of the rules, one process holding the secret key. The console
 /// calls these with the shared platform key rather than reimplementing any of it.
 /// </summary>
@@ -38,13 +38,12 @@ public class PlatformBillingController : ControllerBase
     private readonly IBillingService _billing;
     private readonly IStripeGateway _stripe;
     private readonly ISettingsRepository _settings;
-    private readonly IRetellService _retell;
     private readonly ICallEntitlementService _entitlement;
     private readonly IAuditRepository _audit;
     private readonly ILogger<PlatformBillingController> _logger;
 
     public PlatformBillingController(IBillingRepository repo, IBillingService billing,
-        IStripeGateway stripe, ISettingsRepository settings, IRetellService retell,
+        IStripeGateway stripe, ISettingsRepository settings,
         ICallEntitlementService entitlement, IAuditRepository audit,
         ILogger<PlatformBillingController> logger)
     {
@@ -52,7 +51,6 @@ public class PlatformBillingController : ControllerBase
         _billing = billing;
         _stripe = stripe;
         _settings = settings;
-        _retell = retell;
         _entitlement = entitlement;
         _audit = audit;
         _logger = logger;
@@ -365,11 +363,10 @@ public class PlatformBillingController : ControllerBase
         var endsAt = days == 0 ? DateTime.UtcNow : DateTime.UtcNow.AddDays(days);
         await _repo.SetTrialAsync(orgId, endsAt);
 
-        // Whether the number should now be attached depends on the whole picture, not just the
-        // trial — a suspended account or a paid-up plan both outrank it — so the decision is asked
-        // for rather than assumed.
+        // Whether the agent now answers depends on the whole picture, not just the trial — a
+        // suspended account or a paid-up plan both outrank it — so the decision is asked for rather
+        // than assumed.
         var decision = await _entitlement.EvaluateAsync(orgId, ct);
-        var routingWarning = await _retell.SetInboundRoutingAsync(orgId, decision.IsAllowed, ct);
 
         await _audit.LogAsync(orgId, null, days == 0 ? "TrialEnded" : "TrialGranted",
             days == 0 ? "platform console" : $"Days={days}, EndsAt={endsAt:u} (platform console)");
@@ -384,8 +381,7 @@ public class PlatformBillingController : ControllerBase
             : $"{org.Name} is on a {days}-day free trial until {endsAt:d MMM yyyy}. " +
               "Their agent takes calls until then, at no charge.";
 
-        return Ok(ApiResponse<object>.Ok(new { trialEndsAt = endsAt, days },
-            routingWarning is null ? message : $"{message} {routingWarning}"));
+        return Ok(ApiResponse<object>.Ok(new { trialEndsAt = endsAt, days }, message));
     }
 
     // ---------------------------------------------------------------- restriction
@@ -403,13 +399,9 @@ public class PlatformBillingController : ControllerBase
             ? "Restricted by the platform operator"
             : request.Reason.Trim();
 
-        // The flag goes first and is what the agent's live-call tools read, so the restriction is
-        // in force the moment this returns even if Retell is unreachable below.
+        // The flag is what the agent reads as each call starts and what its live-call tools check, so
+        // the restriction is in force for the very next call.
         await _repo.SetAgentRestrictedAsync(orgId, request.Restricted, request.Restricted ? reason : null);
-
-        // Refusing the tools alone would leave the agent answering — and burning the very minutes
-        // the restriction is usually about. Detaching the number is what actually stops the calls.
-        var routingWarning = await _retell.SetInboundRoutingAsync(orgId, enabled: !request.Restricted, ct);
 
         await _audit.LogAsync(orgId, null,
             request.Restricted ? "AgentRestricted" : "AgentRestrictionLifted",
@@ -422,9 +414,7 @@ public class PlatformBillingController : ControllerBase
             ? $"{org.Name}'s agent has stopped taking calls. Their dashboard still works."
             : $"{org.Name}'s agent is taking calls again.";
 
-        return Ok(ApiResponse<object>.Ok(
-            new { restricted = request.Restricted, routingWarning },
-            routingWarning is null ? message : $"{message} {routingWarning}"));
+        return Ok(ApiResponse<object>.Ok(new { restricted = request.Restricted }, message));
     }
 
     // ---------------------------------------------------------------- usage

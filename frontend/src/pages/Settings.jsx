@@ -1628,19 +1628,16 @@ function BusinessPanel() {
   )
 }
 
-// Retell platform voices. Mirrors backend/Shared/RetellVoices.cs — change both together.
-// The set is closed on purpose: expressive mode is on for every account and Retell only
-// honours it for platform voices, so anything else would quietly sound flatter.
+// The platform's voices. Mirrors backend/Shared/AgentVoices.cs — change both together.
 const VOICES = [
-  { id: 'retell-Grace', name: 'Grace', gender: 'female' },
-  { id: 'retell-Ashley', name: 'Ashley', gender: 'female' },
-  { id: 'retell-Chloe', name: 'Chloe', gender: 'female' },
-  { id: 'retell-Nico', name: 'Nico', gender: 'male' },
+  { id: 'aura-athena', name: 'Athena', gender: 'female' },
+  { id: 'aura-thalia', name: 'Thalia', gender: 'female' },
+  { id: 'aura-andromeda', name: 'Andromeda', gender: 'female' },
+  { id: 'aura-odysseus', name: 'Odysseus', gender: 'male' },
 ]
 
-// Same rule the server applies on sync (RetellVoices.Resolve): a voice saved under an older
-// provider prefix is recognised by name, so an account still on 11labs-Grace shows Grace rather
-// than an empty box. Anything with no counterpart falls back to the first voice.
+// Anything no longer on offer shows as the first voice rather than an empty box, which is what the
+// server settles on too (AgentVoices.Resolve).
 const resolveVoice = (voice) => {
   const text = (voice ?? '').trim().toLowerCase()
   const match = VOICES.find(
@@ -1658,8 +1655,8 @@ function AgentPanel() {
     queryFn: () => api.get('/settings/agent').then(unwrap),
   })
   const { data: status } = useQuery({
-    queryKey: ['retell-status'],
-    queryFn: () => api.get('/retell/status').then(unwrap),
+    queryKey: ['agent-status'],
+    queryFn: () => api.get('/agent/status').then(unwrap),
   })
 
   const [form, setForm] = useState(null)
@@ -1696,7 +1693,7 @@ function AgentPanel() {
             a truncation waiting to happen. */}
         <dl className="grid gap-3 sm:grid-cols-2">
           {[
-            { term: 'Retell phone number', value: status?.retellPhoneNumber ?? 'Not assigned' },
+            { term: 'AI phone number', value: status?.phoneNumber ?? 'Not assigned' },
             { term: 'Transfer number', value: agent.transferNumber ?? 'Not set' },
           ].map((item) => (
             <div key={item.term} className="min-w-0 rounded-2xl bg-panel px-4 py-3">
@@ -1724,7 +1721,7 @@ function AgentPanel() {
         saving={save.isPending}
         error={errorText(save, 'Could not save. Please retry.')}
       >
-        <Field label="Voice" hint="Expressive delivery is on for every voice here.">
+        <Field label="Voice">
           <SelectInput locked={!editing} value={resolveVoice(form.voice)} onChange={set('voice')}>
             {VOICES.map((v) => (
               <option key={v.id} value={v.id}>{v.name} — {v.gender}</option>

@@ -6,35 +6,27 @@ using AiReceptionist.SuperAdmin.Models;
 
 namespace AiReceptionist.SuperAdmin.Services;
 
-/// <summary>Masked view of the platform-wide Retell credential. The key itself is never returned
-/// by the API — only whether one is set and its last four characters.</summary>
-public class RetellConnectionStatus
+/// <summary>Masked view of the platform-wide LiveKit credentials. They are never returned by the API —
+/// only whether each is set and the key's last four characters.</summary>
+public class LiveKitConnectionStatus
 {
-    public bool ApiKeyConfigured { get; set; }
+    public string? Url { get; set; }
+    public bool Configured { get; set; }
     public string? ApiKeyPreview { get; set; }
-    public string? ApiBaseUrl { get; set; }
-    public string? WebhookBaseUrl { get; set; }
+    public bool ApiSecretConfigured { get; set; }
     public string? DefaultVoiceId { get; set; }
-    public bool VerifySignature { get; set; }
     public DateTime? ModifiedAt { get; set; }
     /// <summary>"database" or "configuration" — a key resolving from configuration cannot be
     /// rotated from this screen, which is worth saying out loud.</summary>
     public string? KeySource { get; set; }
-
-    /// <summary>Retell rejects localhost callbacks, so a missing or local webhook base URL means
-    /// syncs will fail or the agent will never call back.</summary>
-    public bool WebhookUsable =>
-        !string.IsNullOrWhiteSpace(WebhookBaseUrl) &&
-        !WebhookBaseUrl.Contains("localhost", StringComparison.OrdinalIgnoreCase) &&
-        !WebhookBaseUrl.Contains("127.0.0.1", StringComparison.Ordinal);
 }
 
 /// <summary>Result of setting a tenant's numbers. <see cref="Synced"/> is false when the values
-/// were stored but Retell would not accept them yet.</summary>
+/// were stored but the number could not be routed to the agent yet.</summary>
 public class AgentNumbersOutcome
 {
     public string? TransferNumber { get; set; }
-    public string? RetellPhoneNumber { get; set; }
+    public string? PhoneNumber { get; set; }
     public bool Synced { get; set; }
     public string? PhoneWarning { get; set; }
 }
@@ -69,35 +61,36 @@ public class PromptPreview
     public string Prompt { get; set; } = "";
 }
 
-public class RetellSyncOutcome
+public class AgentSyncOutcome
 {
     public bool Success { get; set; }
     public string? Message { get; set; }
     public string? AgentId { get; set; }
-    public string? LlmId { get; set; }
-    public string? ConversationFlowId { get; set; }
     public string? PhoneNumber { get; set; }
     public string? PhoneWarning { get; set; }
+}
 
-    /// <summary>Set when a Connect could not delete what this organization already had on Retell,
-    /// which is the one way it can still end up with two agents. Needs saying, not logging.</summary>
-    public string? CleanupWarning { get; set; }
+/// <summary>A browser test call: the link that joins it.</summary>
+public class TestCallSession
+{
+    public string? JoinUrl { get; set; }
 }
 
 public interface IPlatformApiClient
 {
-    Task<RetellConnectionStatus?> GetRetellConnectionAsync(CancellationToken ct = default);
-    Task<(bool ok, string message)> UpdateRetellConnectionAsync(RetellConnectionInput input, CancellationToken ct = default);
-    /// <summary>Pushes one organization's configuration to Retell. <paramref name="fresh"/> is the
-    /// Connect action: the API deletes the agent and knowledge base that organization still owns
-    /// or left behind at its last disconnect, then creates them again. Re-sync leaves it false so
-    /// the existing ones are updated in place instead of being replaced.</summary>
-    Task<RetellSyncOutcome> SyncAgentAsync(int orgId, bool fresh = false, CancellationToken ct = default);
+    Task<LiveKitConnectionStatus?> GetLiveKitConnectionAsync(CancellationToken ct = default);
+    Task<(bool ok, string message)> UpdateLiveKitConnectionAsync(LiveKitConnectionInput input, CancellationToken ct = default);
+    /// <summary>Connects one organization's agent, or re-checks one that is connected, and routes its
+    /// number. <paramref name="fresh"/> marks the Connect action in the audit trail.</summary>
+    Task<AgentSyncOutcome> SyncAgentAsync(int orgId, bool fresh = false, CancellationToken ct = default);
     Task<(bool ok, string message)> DisconnectAgentAsync(int orgId, CancellationToken ct = default);
 
-    /// <summary>Sets the tenant's transfer number and Retell phone number, re-syncing the agent so
-    /// they actually take effect on Retell. <c>synced</c> is false when the numbers were stored but
-    /// Retell rejected the push — a partial success the operator has to act on, so the two are
+    /// <summary>A link that joins a browser test call to this organization's agent, or why not.</summary>
+    Task<(string? joinUrl, string? problem)> CreateTestCallAsync(int orgId, CancellationToken ct = default);
+
+    /// <summary>Sets the tenant's transfer number and the number its AI answers, routing the number
+    /// to the agent. <c>synced</c> is false when the numbers were stored but could not be routed — a
+    /// partial success the operator has to act on, so the two are
     /// reported separately rather than collapsed into one flag.</summary>
     Task<(bool ok, bool synced, string message)> UpdateNumbersAsync(AgentNumbersInput input, CancellationToken ct = default);
 
@@ -105,8 +98,8 @@ public interface IPlatformApiClient
     Task<PromptTemplateStatus?> GetPromptTemplateAsync(CancellationToken ct = default);
 
     /// <summary>Saves the wording, or (with <paramref name="resetToDefaults"/>) throws the overrides
-    /// away. Storing only: no agent on Retell changes until it is next synced, and the returned
-    /// message says how many are still running the old wording.</summary>
+    /// away. Every connected agent uses it from its next call, and the returned message says how many
+    /// that is.</summary>
     Task<(bool ok, string message)> UpdatePromptTemplateAsync(PromptTemplateInput input,
         bool resetToDefaults = false, CancellationToken ct = default);
 
@@ -137,8 +130,8 @@ public interface IPlatformApiClient
         CancellationToken ct = default);
 
     /// <summary>Gives one organization <paramref name="days"/> free days from now, or (0) ends the
-    /// trial it is on. The API owns this rather than the console writing the dates itself because
-    /// the same call has to re-point the organization's phone number at Retell.</summary>
+    /// trial it is on. The API owns this rather than the console writing the dates itself because it
+    /// also decides what the change means for the agent.</summary>
     Task<(bool ok, string message)> SetTrialAsync(int orgId, int days, CancellationToken ct = default);
 
     /// <summary>Totals every elapsed billing period now instead of waiting for the sweep.</summary>
@@ -148,10 +141,9 @@ public interface IPlatformApiClient
 /// <summary>
 /// Calls the tenant API's platform endpoints, authenticated with the shared Platform:AdminKey.
 ///
-/// Retell agent creation depends on the generated final prompt, the tool definitions and the
-/// webhook URLs — all of which the tenant API already owns and re-syncs in the background when a
-/// tenant edits their knowledge base. Re-implementing that here would leave two prompt builders
-/// to keep identical, so this app drives the API instead of talking to Retell directly.
+/// Connecting an agent depends on the generated final prompt and the tool definitions, all of which
+/// the tenant API already owns. Re-implementing that here would leave two prompt builders to keep
+/// identical, so this app drives the API instead of talking to LiveKit directly.
 /// </summary>
 public class PlatformApiClient : IPlatformApiClient
 {
@@ -170,53 +162,70 @@ public class PlatformApiClient : IPlatformApiClient
         _logger = logger;
     }
 
-    public async Task<RetellConnectionStatus?> GetRetellConnectionAsync(CancellationToken ct = default)
+    public async Task<LiveKitConnectionStatus?> GetLiveKitConnectionAsync(CancellationToken ct = default)
     {
         try
         {
-            var response = await _http.GetAsync("api/v1/platform/retell/connection", ct);
-            var envelope = await ReadEnvelopeAsync<RetellConnectionStatus>(response, ct);
+            var response = await _http.GetAsync("api/v1/platform/livekit/connection", ct);
+            var envelope = await ReadEnvelopeAsync<LiveKitConnectionStatus>(response, ct);
             return envelope.Data;
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Could not read the Retell connection from the tenant API.");
+            _logger.LogError(ex, "Could not read the LiveKit connection from the tenant API.");
             return null;
         }
     }
 
-    public async Task<(bool ok, string message)> UpdateRetellConnectionAsync(
-        RetellConnectionInput input, CancellationToken ct = default)
+    public async Task<(bool ok, string message)> UpdateLiveKitConnectionAsync(
+        LiveKitConnectionInput input, CancellationToken ct = default)
     {
         try
         {
-            var response = await _http.PutAsync("api/v1/platform/retell/connection", Json(input), ct);
-            var envelope = await ReadEnvelopeAsync<RetellConnectionStatus>(response, ct);
+            var response = await _http.PutAsync("api/v1/platform/livekit/connection", Json(input), ct);
+            var envelope = await ReadEnvelopeAsync<LiveKitConnectionStatus>(response, ct);
             return (envelope.Success, envelope.Message ?? (envelope.Success ? "Saved." : "Could not save."));
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Could not save the Retell connection.");
+            _logger.LogError(ex, "Could not save the LiveKit connection.");
             return (false, Unreachable(ex));
         }
     }
 
-    public async Task<RetellSyncOutcome> SyncAgentAsync(int orgId, bool fresh = false, CancellationToken ct = default)
+    public async Task<AgentSyncOutcome> SyncAgentAsync(int orgId, bool fresh = false, CancellationToken ct = default)
     {
         try
         {
             var response = await _http.PostAsync(
-                $"api/v1/platform/retell/{orgId}/sync{(fresh ? "?fresh=true" : "")}", Empty(), ct);
-            var envelope = await ReadEnvelopeAsync<RetellSyncOutcome>(response, ct);
-            var outcome = envelope.Data ?? new RetellSyncOutcome();
+                $"api/v1/platform/livekit/{orgId}/sync{(fresh ? "?fresh=true" : "")}", Empty(), ct);
+            var envelope = await ReadEnvelopeAsync<AgentSyncOutcome>(response, ct);
+            var outcome = envelope.Data ?? new AgentSyncOutcome();
             outcome.Success = envelope.Success;
             outcome.Message = envelope.Message;
             return outcome;
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Retell sync failed for organization {OrgId}.", orgId);
-            return new RetellSyncOutcome { Success = false, Message = Unreachable(ex) };
+            _logger.LogError(ex, "Agent sync failed for organization {OrgId}.", orgId);
+            return new AgentSyncOutcome { Success = false, Message = Unreachable(ex) };
+        }
+    }
+
+    public async Task<(string? joinUrl, string? problem)> CreateTestCallAsync(int orgId, CancellationToken ct = default)
+    {
+        try
+        {
+            var response = await _http.PostAsync($"api/v1/voice/test-session/{orgId}", Empty(), ct);
+            var envelope = await ReadEnvelopeAsync<TestCallSession>(response, ct);
+            return envelope.Success && envelope.Data?.JoinUrl is { } joinUrl
+                ? (joinUrl, null)
+                : (null, envelope.Message ?? "Could not start a test call.");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Could not start a test call for organization {OrgId}.", orgId);
+            return (null, Unreachable(ex));
         }
     }
 
@@ -225,8 +234,8 @@ public class PlatformApiClient : IPlatformApiClient
     {
         try
         {
-            var response = await _http.PutAsync($"api/v1/platform/retell/{input.OrganizationId}/numbers",
-                Json(new { input.TransferNumber, input.RetellPhoneNumber }), ct);
+            var response = await _http.PutAsync($"api/v1/platform/livekit/{input.OrganizationId}/numbers",
+                Json(new { input.TransferNumber, input.PhoneNumber }), ct);
             var envelope = await ReadEnvelopeAsync<AgentNumbersOutcome>(response, ct);
             var synced = envelope.Success && envelope.Data?.Synced == true;
             return (envelope.Success, synced,
@@ -300,13 +309,13 @@ public class PlatformApiClient : IPlatformApiClient
     {
         try
         {
-            var response = await _http.PostAsync($"api/v1/platform/retell/{orgId}/disconnect", Empty(), ct);
+            var response = await _http.PostAsync($"api/v1/platform/livekit/{orgId}/disconnect", Empty(), ct);
             var envelope = await ReadEnvelopeAsync<object>(response, ct);
             return (envelope.Success, envelope.Message ?? (envelope.Success ? "Disconnected." : "Could not disconnect."));
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Retell disconnect failed for organization {OrgId}.", orgId);
+            _logger.LogError(ex, "Agent disconnect failed for organization {OrgId}.", orgId);
             return (false, Unreachable(ex));
         }
     }
@@ -425,7 +434,7 @@ public class PlatformApiClient : IPlatformApiClient
         var body = await response.Content.ReadAsStringAsync(ct);
 
         // A 401 here means the two apps disagree about Platform:AdminKey — a configuration
-        // mistake, not a Retell problem, so say which one it is.
+        // mistake, not a LiveKit problem, so say which one it is.
         if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized)
             return new Envelope<T>
             {

@@ -54,36 +54,19 @@ public class Payment : PaymentRecord
     public string? RecordedByName { get; set; }
 }
 
-/// <summary>The single platform-wide Retell credential. Every tenant agent is created under this
-/// one Retell account, so the connection is not per-organization.</summary>
-public class RetellConnection
-{
-    public int Id { get; set; }
-    public string? ApiKey { get; set; }
-    public string ApiBaseUrl { get; set; } = "https://api.retellai.com";
-    public string? WebhookBaseUrl { get; set; }
-    public string? DefaultVoiceId { get; set; }
-    public bool VerifySignature { get; set; } = true;
-    public DateTime? ModifiedAt { get; set; }
-    public int? ModifiedByUserId { get; set; }
-}
-
-/// <summary>One tenant's Retell agent binding, as stored in AgentConfig.</summary>
+/// <summary>One tenant's voice agent, as stored in AgentConfig.</summary>
 public class OrganizationAgent
 {
     public int OrganizationId { get; set; }
     public string Voice { get; set; } = "";
     public string Language { get; set; } = "";
     public string? TransferNumber { get; set; }
-    public string? RetellAgentId { get; set; }
-    public string? RetellLlmId { get; set; }
-    public string? RetellConversationFlowId { get; set; }
-    public string? RetellKnowledgeBaseId { get; set; }
-    public string? RetellPhoneNumber { get; set; }
+    public string? AgentId { get; set; }
+    public string? PhoneNumber { get; set; }
     public DateTime? LastSyncedAt { get; set; }
     public bool Enabled { get; set; }
 
-    /// <summary>Connected means an agent exists on Retell for this tenant. Once true the admin
+    /// <summary>Connected means the voice agent answers for this tenant. Once true the admin
     /// may only re-sync or disconnect — never "connect" a second agent.</summary>
-    public bool IsConnected => !string.IsNullOrWhiteSpace(RetellAgentId);
+    public bool IsConnected => !string.IsNullOrWhiteSpace(AgentId);
 }

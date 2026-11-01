@@ -13,9 +13,9 @@ public record InfoItem(string Kind, string Title, string Text, string? Summary =
 /// <summary>
 /// The agent's reference material, served from this platform's own database a piece at a time.
 ///
-/// It replaces Retell's built-in knowledge base, which cost on two counts: a per-minute add-on on
+/// It replaces the voice provider's built-in knowledge base, which cost on two counts: a per-minute add-on on
 /// every call, and the chunks it retrieved being pushed into the model's context on every turn,
-/// asked for or not — which, on top of the prompt, is what took turns past the token count Retell
+/// asked for or not — which, on top of the prompt, is what took turns past the token count the provider
 /// starts scaling the bill at. Here the agent asks with <c>lookup_info</c> only when a caller
 /// actually wants a fact, and gets back the two or three entries that answer it.
 ///

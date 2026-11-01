@@ -21,8 +21,7 @@
         <p>
             The words every tenant's receptionist is built from — how it talks and what it must never
             do on every turn, then what it does at each stage of a call. One text for the whole platform.
-            Saving stores it; a live agent only picks it up the next time that organization is
-            synced from the Retell AI screen.
+            Saving is live: every connected agent uses it from its next call.
         </p>
     </div>
 </div>
@@ -68,9 +67,9 @@ else
                 are stored.
             </p>
             <p class="note">
-                Nothing here is pushed to Retell. Agents keep the prompt they were built with until
-                they are re-synced, so you can edit, preview and come back to it — then roll it out
-                one organization at a time from <a asp-controller="Retell" asp-action="Index">Retell AI</a>.
+                Agents read this as each call starts, so there is no separate roll-out: saving changes
+                what every connected agent says from its next call. Use the preview to read an
+                organization's prompt back before you save.
             </p>
             <form method="post" asp-action="Reset" style="margin-top:12px;"
                   onsubmit="return confirm('Restore every section to the platform default?');">

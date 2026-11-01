@@ -38,11 +38,11 @@ public sealed record CallFlow(IReadOnlyList<CallTool> GeneralTools, IReadOnlyLis
 /// needs, and the edges it may leave by. Fewer tools in front of the model on a turn means fewer wrong
 /// calls and a faster reply.
 ///
-/// Platform-neutral on purpose. Retell receives it as an LLM or a conversation flow (RetellService),
+/// Platform-neutral on purpose, so moving voice platform again means a new reader, not a new call flow.
 /// and the LiveKit agent reads it from the voice agent config endpoint, so a change to a tool or a
 /// stage reaches both from this one place.
 ///
-/// Edges carry no parameters on purpose. Retell would substitute them into later state prompts
+/// Edges carry no parameters on purpose. A platform could substitute them into later state prompts
 /// as dynamic variables, which puts words the caller chose into the instructions the agent
 /// obeys. The conversation already holds the time they picked; nothing needs copying out of it.
 /// </summary>
@@ -165,7 +165,7 @@ public static class CallFlowBuilder
             new(CallToolKind.EndCall, "end_call", "End the call politely once the caller has no further requests."),
         };
 
-        // Strict E.164 (no spaces/dashes): Retell rejects anything else, and a SIP transfer dials it as is.
+        // Strict E.164 (no spaces/dashes): a SIP transfer dials it as is.
         var transferE164 = PhoneUtil.Normalize(transferNumber);
         if (transferE164.Length > 0)
             generalTools.Add(new CallTool(CallToolKind.TransferCall, "transfer_to_human",

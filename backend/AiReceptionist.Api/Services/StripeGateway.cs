@@ -28,9 +28,9 @@ public class StripeUrls
 /// Everything this platform asks of Stripe, in one place.
 ///
 /// Stripe lives in the tenant API rather than the super admin console for two reasons: the webhook
-/// needs a publicly reachable endpoint, which this application already is (Retell calls it), and
+/// needs a publicly reachable endpoint, which this application already is (LiveKit calls it), and
 /// the secret key then exists in exactly one process. The console drives all of this through the
-/// platform endpoints, the same way it already drives Retell.
+/// platform endpoints, the same way it already drives LiveKit.
 /// </summary>
 public interface IStripeGateway
 {

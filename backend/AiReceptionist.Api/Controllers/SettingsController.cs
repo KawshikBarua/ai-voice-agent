@@ -16,16 +16,14 @@ public class SettingsController : ControllerBase
     private readonly IHolidayRepository _holidays;
     private readonly ITenantProvider _tenant;
     private readonly IAuditRepository _audit;
-    private readonly IRetellSyncQueue _retellSync;
 
     public SettingsController(ISettingsRepository settings, IHolidayRepository holidays,
-        ITenantProvider tenant, IAuditRepository audit, IRetellSyncQueue retellSync)
+        ITenantProvider tenant, IAuditRepository audit)
     {
         _settings = settings;
         _holidays = holidays;
         _tenant = tenant;
         _audit = audit;
-        _retellSync = retellSync;
     }
 
     [HttpGet("organization")]
@@ -57,7 +55,6 @@ public class SettingsController : ControllerBase
 
         await _settings.UpdateOrganizationAsync(org);
         await _audit.LogAsync(_tenant.OrganizationId, _tenant.UserId, "OrganizationSettingsUpdated");
-        _retellSync.Enqueue(_tenant.OrganizationId);
         return Ok(ApiResponse<Organization>.Ok(org, "Settings updated successfully."));
     }
 
@@ -95,7 +92,6 @@ public class SettingsController : ControllerBase
 
         await _audit.LogAsync(_tenant.OrganizationId, _tenant.UserId, "HolidayAdded",
             $"{holiday.Date:yyyy-MM-dd} {holiday.Name}");
-        _retellSync.Enqueue(_tenant.OrganizationId);
         return Ok(ApiResponse<Holiday>.Ok(holiday, "Closure saved."));
     }
 
@@ -105,7 +101,6 @@ public class SettingsController : ControllerBase
     {
         await _holidays.DeleteAsync(_tenant.OrganizationId, id);
         await _audit.LogAsync(_tenant.OrganizationId, _tenant.UserId, "HolidayRemoved", $"HolidayId={id}");
-        _retellSync.Enqueue(_tenant.OrganizationId);
         return Ok(ApiResponse<object>.Ok(new { }, "Closure removed."));
     }
 
@@ -119,37 +114,33 @@ public class SettingsController : ControllerBase
     {
         config.OrganizationId = _tenant.OrganizationId;
 
-        // Settled here, not only on sync, so what the tenant sees back is what their callers will
-        // actually hear. A voice outside the platform set would lose expressive mode, so the
-        // nearest one by name is stored instead.
-        config.Voice = RetellVoices.Resolve(config.Voice);
+        // Settled here so what the tenant sees back is what their callers will actually hear.
+        config.Voice = AgentVoices.Resolve(config.Voice);
 
         var existing = await _settings.GetAgentConfigAsync(_tenant.OrganizationId);
 
         // Preserve everything the tenant does not own. The two phone numbers are platform
         // property: both are set from the super admin console (PlatformController), because the
-        // Retell number decides which agent answers a number on the shared Retell account and the
-        // transfer number is dialled by Retell on a cold transfer. Taking them from the stored row
-        // rather than the request means a hand-crafted PUT cannot change either — the tenant UI
+        // number dialled decides whose call it is on the shared LiveKit project and the transfer
+        // number is dialled on a cold transfer. Taking them, and the agent id, from the stored row
+        // rather than the request means a hand-crafted PUT cannot change any of them — the tenant UI
         // showing them as read-only is presentation, this is the actual rule.
         if (existing is not null)
         {
             config.TransferNumber = existing.TransferNumber;
-            config.RetellPhoneNumber = existing.RetellPhoneNumber;
-            config.RetellAgentId ??= existing.RetellAgentId;
-            config.RetellLlmId ??= existing.RetellLlmId;
-            config.RetellConversationFlowId ??= existing.RetellConversationFlowId;
+            config.PhoneNumber = existing.PhoneNumber;
+            config.AgentId = existing.AgentId;
             config.LastSyncedAt = existing.LastSyncedAt;
         }
         else
         {
             config.TransferNumber = null;
-            config.RetellPhoneNumber = null;
+            config.PhoneNumber = null;
+            config.AgentId = null;
         }
 
         await _settings.UpsertAgentConfigAsync(config);
         await _audit.LogAsync(_tenant.OrganizationId, _tenant.UserId, "AiConfigurationChanged");
-        _retellSync.Enqueue(_tenant.OrganizationId);
         return Ok(ApiResponse<AgentConfig>.Ok(config, "AI agent configuration updated."));
     }
 }

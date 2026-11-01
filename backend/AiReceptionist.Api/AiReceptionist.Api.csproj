@@ -30,10 +30,10 @@
     <Compile Include="..\Shared\BillingSchema.cs" Link="Data\BillingSchema.cs" />
     <Compile Include="..\Shared\BillingMath.cs" Link="Data\BillingMath.cs" />
     <Compile Include="..\Shared\BillingEntities.cs" Link="Data\BillingEntities.cs" />
-    <Compile Include="..\Shared\RetellVoices.cs" Link="Data\RetellVoices.cs" />
+    <Compile Include="..\Shared\AgentVoices.cs" Link="Data\AgentVoices.cs" />
   </ItemGroup>
 
-  <!-- The developer's own secrets (live Retell key and all) must never ride along in a publish.
+  <!-- The developer's own secrets (live LiveKit keys and all) must never ride along in a publish.
        A hosted copy brings its own appsettings.Local.json — see deploy/monsterasp. -->
   <ItemGroup>
     <Content Update="appsettings.Local.json" CopyToPublishDirectory="Never" />

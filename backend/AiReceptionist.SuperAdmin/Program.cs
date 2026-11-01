@@ -47,7 +47,7 @@ builder.Services.AddCors(options =>
     }));
 
 // The platform key authenticates this app to the tenant API's /api/v1/platform endpoints, which
-// can rotate the Retell credential and re-point any tenant's agent. A shipped placeholder is
+// can rotate the LiveKit credentials and re-point any tenant's agent. A shipped placeholder is
 // public knowledge, so refuse to start on one rather than run with a guessable console-to-API link.
 var platformKey = Environment.GetEnvironmentVariable("PLATFORM__ADMINKEY")
     ?? builder.Configuration["Platform:AdminKey"];
@@ -65,8 +65,8 @@ builder.Services.AddHttpClient<IPlatformApiClient, PlatformApiClient>(http =>
 {
     http.BaseAddress = new Uri(apiBaseUrl.TrimEnd('/') + "/");
     http.DefaultRequestHeaders.Add("X-Platform-Key", platformKey);
-    // A Retell sync creates an LLM and an agent over several upstream calls; the default
-    // 100 seconds is tight when Retell is slow, and a timeout here looks like a failed sync.
+    // A sync makes several calls to LiveKit's telephony API, and a timeout here looks like a failed
+    // sync, so it is given plenty of room.
     http.Timeout = TimeSpan.FromSeconds(180);
 });
 

@@ -1,6 +1,7 @@
 // The Frontly API as the agent sees it: a tenant's whole call when one starts
-// (GET /api/v1/voice/agent/{orgId}/config), and the tool endpoints Retell's agents use too
-// (POST /api/v1/ai/tools/{orgId}/{name}). Both are authenticated with X-Agent-Key.
+// (GET /api/v1/voice/agent/{orgId}/config), its tool endpoints (POST /api/v1/ai/tools/{orgId}/{name}),
+// and the report of each finished call (POST /api/v1/voice/agent/{orgId}/calls). All authenticated
+// with X-Agent-Key.
 
 import type { JSONSchema7 } from 'json-schema';
 
@@ -65,11 +66,13 @@ function setting(name: string): string {
 
 const apiBase = () => setting('FRONTLY_API_BASE_URL').replace(/\/+$/, '');
 
-export async function fetchAgentConfig(orgId: number): Promise<AgentConfig> {
+/** The call config for an organization; null when it has no connected agent. */
+export async function fetchAgentConfig(orgId: number): Promise<AgentConfig | null> {
   const response = await fetch(`${apiBase()}/api/v1/voice/agent/${orgId}/config`, {
     headers: { 'X-Agent-Key': setting('FRONTLY_AGENT_KEY') },
     signal: AbortSignal.timeout(10_000),
   });
+  if (response.status === 404) return null;
   if (!response.ok)
     throw new Error(`The Frontly API refused the call config for organization ${orgId}: ` +
       `${response.status} ${await response.text()}`);
@@ -77,7 +80,7 @@ export async function fetchAgentConfig(orgId: number): Promise<AgentConfig> {
 }
 
 /** The call config for a phone call, found by the number the caller dialled; null when no
- * organization has that number. */
+ * organization with a connected agent has that number. */
 export async function fetchAgentConfigByNumber(dialed: string): Promise<AgentConfig | null> {
   const response = await fetch(`${apiBase()}/api/v1/voice/agent/by-number/config?to=${encodeURIComponent(dialed)}`, {
     headers: { 'X-Agent-Key': setting('FRONTLY_AGENT_KEY') },
@@ -98,7 +101,6 @@ export async function callTool(call: CallInfo, name: string, args: unknown): Pro
   const response = await fetch(`${apiBase()}/api/v1/ai/tools/${call.orgId}/${encodeURIComponent(name)}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Agent-Key': setting('FRONTLY_AGENT_KEY') },
-    // The shape Retell sends, so the same endpoints serve both platforms unchanged.
     body: JSON.stringify({
       name,
       args: args ?? {},
@@ -110,4 +112,40 @@ export async function callTool(call: CallInfo, name: string, args: unknown): Pro
   const body = await response.text();
   if (response.ok || response.status === 403) return body;
   throw new Error(`Tool ${name} failed for organization ${call.orgId}: ${response.status} ${body}`);
+}
+
+/** What the agent knows about a call once it has ended. Times are Unix milliseconds. */
+export interface CallReport {
+  callId: string;
+  fromNumber?: string;
+  webCall: boolean;
+  startedAtMs: number;
+  endedAtMs: number;
+  transferred: boolean;
+  transcript?: string;
+  summary?: string;
+  recordingUrl?: string;
+}
+
+/**
+ * Hands a finished call to the Frontly API, a few times if it has to: this is what the call's history
+ * and minutes are built from. LiveKit's webhook records the phone calls this does not get through for,
+ * without the transcript.
+ */
+export async function reportCall(orgId: number, report: CallReport): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const response = await fetch(`${apiBase()}/api/v1/voice/agent/${orgId}/calls`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Agent-Key': setting('FRONTLY_AGENT_KEY') },
+        body: JSON.stringify(report),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (response.ok) return;
+      throw new Error(`${response.status} ${await response.text()}`);
+    } catch (error) {
+      if (attempt === 3) throw error;
+      await new Promise((resolve) => setTimeout(resolve, attempt * 2_000));
+    }
+  }
 }

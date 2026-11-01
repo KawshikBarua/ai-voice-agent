@@ -1,6 +1,6 @@
 # Frontly SaaS Platform
 
-Multi-tenant SaaS platform that automates inbound phone calls with AI voice agents (Retell AI) and
+Multi-tenant SaaS platform that automates inbound phone calls with AI voice agents (LiveKit) and
 gives businesses a dashboard for appointments, customers, services, products, knowledge base and calls.
 Industry-independent: clinics, plumbers, salons, law firms — any appointment-based business.
 
@@ -44,9 +44,9 @@ A read-through cache sits in front of SQL for the handful of reads that dominate
 | What | Why it is cached | Stale for |
 | --- | --- | --- |
 | Tenant settings row | Read by every live-call tool, every prompt build, every dashboard load | 5 min, dropped on write |
-| Retell agent linkage | Read by every webhook and every sync pass | 5 min, dropped on write |
-| Platform Retell connection | Read before every outbound Retell call | 5 min, dropped on write |
-| Platform prompt wording | Read by every agent sync — every connected tenant on each restart | 5 min, dropped on write |
+| Tenant agent settings | Read by every call as it starts and ends | 5 min, dropped on write |
+| Platform LiveKit connection | Read on every LiveKit webhook and sync | 5 min, dropped on write |
+| Platform prompt wording | Read as every call starts | 5 min, dropped on write |
 | Dashboard aggregates | The heaviest query in the app, re-run on every page load | 60 s |
 | Sidebar badge counts | Polled once a minute by every open tab | 20 s |
 | Minutes used | Polled every 15 s by every open tab | 10 s |
@@ -114,7 +114,7 @@ frontend from its own `wwwroot`. The super admin console and the landing page ar
 3. Run it again to build and upload. `-PackageOnly` builds without uploading.
 
 Profiles, the hosted settings and the build output are all git-ignored. Your own
-`appsettings.Local.json` is never published. The hosted copy starts with no Retell or Stripe key,
+`appsettings.Local.json` is never published. The hosted copy starts with no LiveKit or Stripe key,
 so it cannot touch your live agents until you add one on purpose. HTTPS on the free plan needs a
 support ticket; until then the browser falls back to plain JSON (WebCrypto needs a secure origin)
 and browser notifications are unavailable.
@@ -131,8 +131,8 @@ and browser notifications are unavailable.
 | Calendar (§9) | Month view with per-day appointment preview |
 | Products & Services (§11–12) | CRUD APIs with pagination; products can be disabled per org |
 | Knowledge Base (§13) | CRUD + auto-generated **final AI prompt** (system prompt + business info + services + products + FAQs + policies + hours); core instructions not editable by tenants, only platform-wide from the super admin console |
-| AI Agent (§14) | Per-tenant config: voice, language, greeting, transfer number, Retell agent id |
-| Call management (§15) | Call log with transcript, recording URL, AI summary; Retell webhook endpoint (`POST /api/v1/webhooks/retell`) |
+| AI Agent (§14) | Per-tenant config: voice, language, greeting, phone number, transfer number |
+| Call management (§15) | Call log with transcript, recording URL, AI summary, reported by the voice agent; LiveKit webhook endpoint (`POST /api/v1/webhooks/livekit`) |
 | Service areas | Per-branch coverage (country, city, radius in miles or the whole city); every address a caller gives is geocoded against them on OpenStreetMap before booking, with nearby landmarks used to confirm the street ([below](#service-areas)) |
 | Security (§20) | Standardized response envelope with traceId, exception middleware, CORS restrictions, IP + login rate limiting, audit trail, soft delete, encrypted web-app payloads (below) |
 | API standards (§21) | REST, pagination/filtering, Swagger, response compression, health checks (`/health`) |
@@ -157,8 +157,8 @@ application layer, on top of TLS.
   `X-Enc-Renew: 1` and the client re-handshakes and retries once — invisible to the user. Sessions
   are held in memory, so this wants a single instance or sticky sessions until the Redis scaffold
   point is wired.
-- **Exempt by path** — always plain JSON: `/api/v1/webhooks/*` and `/api/v1/ai/tools/*` (Retell
-  signs the raw body with `X-Retell-Signature`, so rewriting it would break verification),
+- **Exempt by path** — always plain JSON: `/api/v1/webhooks/*` (LiveKit signs the raw body, so
+  rewriting it would break verification), `/api/v1/ai/tools/*` and `/api/v1/voice/*` (the voice agent),
   `/api/v1/platform/*` (the super admin console), `/api/v1/crypto/*`, `/health` and `/swagger`.
 - **Settings** — `Encryption:Enabled` (default true) and `Encryption:Required` (default false).
   With `Required` false, an unencrypted client still works, which keeps Swagger and curl usable;
@@ -178,16 +178,16 @@ session, and the tenant app exposes nothing to the `SuperAdmin` role.
 - **Dashboard** — every organization's revenue (paid appointments), outstanding balance, call volume
   and missed/transferred split, appointments, customers, users, AI agent state and subscription
   standing. Per-organization detail adds monthly call volume, recent calls and recent appointments.
-- **Retell AI** — the platform-wide API key, base URL, webhook URL, default voice and signature
-  verification live on one screen. Each tenant is either **Connect**-able or, once an agent exists,
+- **LiveKit** — the platform-wide project URL, API key, API secret and default voice live on one
+  screen. Each tenant is either **Connect**-able or, once an agent exists,
   offers only **Re-sync** and **Disconnect**. The rule is enforced server-side, so an organization can
   never end up with a second agent.
 - **AI Prompt** — the wording every tenant's receptionist is built from: the general prompt (how it
   talks, the rules it cannot break) and one prompt per call state — finding out what they need,
   finding a time (one version for businesses the customer visits, one for trades that travel to
-  them), taking the booking, and an appointment they already have. One text for the whole platform. Saving stores
-  it and touches nothing on Retell: a connected agent keeps the prompt it was built with until it is
-  re-synced, so a rollout stays a deliberate, per-organization act. A section left blank falls back to the built-in default in
+  them), taking the booking, and an appointment they already have. One text for the whole platform. The agent reads
+  it as each call starts, so saving is live: every connected agent uses it from its next call. A
+  section left blank falls back to the built-in default in
   `Services/PromptDefaults.cs`, so only genuine overrides are stored and "restore defaults" is a
   matter of clearing the box. The screen also previews the finished prompt for any tenant, with that
   tenant's industry, hours and closures filled in.
@@ -211,19 +211,17 @@ session, and the tenant app exposes nothing to the `SuperAdmin` role.
   rather than adding to it, and ending one early is a button on the same card. Sign-in is never
   affected, and the customer's billing page counts the days down and says when they have run out.
 - **Restricting one agent** — narrower than disabling an account. The organization's agent stops
-  taking calls (its number is detached from Retell and its live-call tools are refused) while
-  sign-in keeps working, so a customer who has been cut off can still log in, read why on their
-  billing page, and settle up. Ordinary tenant edits queue an agent re-sync, which deliberately
-  skips re-attaching the number while a restriction is in force.
+  taking calls (the agent politely refuses each call as it starts, and its live-call tools are
+  refused) while sign-in keeps working, so a customer who has been cut off can still log in, read why
+  on their billing page, and settle up.
 
 **Disabling an organization** (`Organizations.IsActive = 0`) is enforced by the tenant API: sign-in
 and token refresh return 403, outstanding refresh tokens are burned, and the AI agent's live-call
 tools are refused — so a suspended tenant stops costing money within one access-token lifetime.
 
 Agent creation is *not* reimplemented in the console. It calls the API's platform endpoints
-(`/api/v1/platform/retell/*`), authenticated with the shared `Platform:AdminKey` in an
-`X-Platform-Key` header, so the prompt builder and tool definitions stay in one place and cannot
-drift from the API's background re-sync worker. Set the same random 32+ character value in both
+(`/api/v1/platform/livekit/*`), authenticated with the shared `Platform:AdminKey` in an
+`X-Platform-Key` header, so the prompt builder and tool definitions stay in one place. Set the same random 32+ character value in both
 apps' `appsettings.Local.json` (or `PLATFORM__ADMINKEY`); neither app will start, and the endpoints
 return 503, on a missing or placeholder key.
 
@@ -272,7 +270,7 @@ payment is recorded by hand, exactly as before.
 1. Put your Stripe **secret key** in `backend/AiReceptionist.Api/appsettings.Local.json`
    (git-ignored): `{ "Stripe": { "SecretKey": "sk_...", "WebhookSecret": "whsec_..." } }`
    — or set `STRIPE__SECRETKEY` / `STRIPE__WEBHOOKSECRET`.
-2. The API must be publicly reachable for Stripe to call back — the same tunnel Retell already
+2. The API must be publicly reachable for Stripe to call back — the same tunnel LiveKit's webhook
    needs (`ngrok http 5200`, or a Cloudflare tunnel).
 3. In the Stripe dashboard add an endpoint at `https://<your-public-url>/api/v1/webhooks/stripe`,
    subscribed to `invoice.created`, `invoice.finalized`, `invoice.paid`, `invoice.payment_failed`,
@@ -332,38 +330,34 @@ so they can reach you rather than simply block you. If the map cannot be reached
 go through unchecked and are marked `Unverified`: refusing every caller because a free service is
 having a bad afternoon is a far worse failure than the occasional unvetted address.
 
-## Retell AI integration
+## LiveKit voice integration
 
-Fully implemented in `Services/RetellService.cs`, `Controllers/RetellController.cs`,
-`Controllers/AiToolsController.cs` and `Controllers/RetellWebhookController.cs`:
+The receptionist is a Node worker in `agent/` (see its README), with the platform's side in
+`Services/LiveKitService.cs`, `Controllers/VoiceAgentController.cs`, `Controllers/AiToolsController.cs`
+and `Controllers/LiveKitWebhookController.cs`:
 
-- **Agent sync** — `POST /api/v1/platform/retell/{orgId}/sync` (the *Connect* / *Re-sync* buttons in
-  the super admin console) creates or updates the tenant's Retell LLM and Agent (voice, language,
-  webhook). The LLM is **multi-prompt**: a general prompt in force on every turn, plus four states
-  (`triage` → `scheduling` → `booking`, and `existing_booking`), each with its own short prompt and
-  only the tools that stage uses — so the model reads less and chooses between fewer tools on every
-  turn. The per-call clock is the last line of the general prompt, keeping everything before it
-  identical from call to call so the model provider can reuse its cached copy. Subsequent knowledge-base / service /
-  product / settings changes re-sync automatically via a background worker. Tenants themselves get
-  only `GET /api/v1/retell/status`, which is read-only.
+- **Call config** — `GET /api/v1/voice/agent/{orgId}/config` (or `by-number/config?to=` on a phone
+  call) gives the agent the tenant's whole call as it starts: a general prompt in force on every turn,
+  plus four stages (`triage` → `scheduling` → `booking`, and `existing_booking`), each with its own
+  short prompt and only the tools that stage uses. Nothing is stored on LiveKit, so a tenant's edit is
+  live on the very next call. The current time is the last line of the agent's instructions, keeping
+  everything before it identical from call to call so the model provider can reuse its cached copy.
+- **Connect / Re-sync / Disconnect** — `POST /api/v1/platform/livekit/{orgId}/sync` and `/disconnect`
+  (the buttons in the super admin console). Connecting checks the LiveKit credentials and that the
+  tenant's call can be built, marks the tenant connected, and routes its number to the agent's dispatch
+  rule. The agent answers only for a connected tenant. Tenants themselves get only
+  `GET /api/v1/agent/status`, which is read-only.
 - **Live-call tools** — during calls the agent invokes `POST /api/v1/ai/tools/{orgId}/...`:
-  `identify_customer`, `check_availability`, `book_appointment`, `cancel_appointment`,
-  `reschedule_appointment`, `check_appointment` — plus Retell's built-in `end_call` and
-  `transfer_call` (to the configured transfer number). All data comes from AiDB, so the AI never
-  invents appointments (SRS §19). There is **no pricing tool**: the service and product catalogues
-  are uploaded as knowledge-base documents on every sync, so the agent answers a price question from
-  context instead of pausing the call for a round-trip. Prices therefore reflect the last sync —
-  fine for prices, worth knowing for stock counts.
-- **Webhook** — `POST /api/v1/webhooks/retell` handles `call_ended` / `call_analyzed`: stores the call
-  log, transcript, recording URL and AI summary, matches returning customers by phone, and writes
-  customer timeline events. Tenant is resolved from the payload's `agent_id`.
-- **Automatic call backfill** — `Services/CallBackfillWorker.cs` runs the same import the *Sync*
-  button runs, for every connected tenant, every `Retell:CallSyncMinutes` minutes (default 5) and
-  once at startup. It exists because minutes are summed from `CallLogs`: until a call has a row,
-  neither it nor its minutes exist anywhere in the product, so a webhook that never arrived — a
-  rotated tunnel URL, a restart mid-call, a delivery Retell gave up on — left the dashboard looking
-  frozen until somebody pressed Sync by hand. Calls already stored are skipped, so a quiet period
-  costs one Retell call per tenant and no writes.
+  `lookup_info`, `identify_customer`, `check_availability`, `book_appointment`, `cancel_appointment`,
+  `reschedule_appointment`, `check_appointment` — plus `end_call` and `transfer_call` (to the
+  configured transfer number). All data comes from AiDB, so the AI never invents appointments (SRS §19).
+- **Call records** — as a call ends the agent posts `POST /api/v1/voice/agent/{orgId}/calls`: length,
+  transcript, an AI summary and the recording address. `Services/CallRecorder.cs` stores the call log,
+  matches returning customers by phone, and writes customer timeline events. Minutes are summed from
+  `CallLogs`.
+- **Webhook** — `POST /api/v1/webhooks/livekit` is the net under that report. LiveKit says when a phone
+  caller leaves whatever became of the agent, so a crashed worker cannot leave a call off the record and
+  unbilled. Either can arrive first; the unique index on `ExternalCallId` keeps it to one row.
 - **Transferred-call intent capture** — cold transfers hand the call to a human, so the AI's live
   tools stop firing and anything the human books is invisible to the system. A background worker
   (`Services/CallIntentWorker.cs`) reads the transcript of each **transferred** call with Claude
@@ -371,26 +365,26 @@ Fully implemented in `Services/RetellService.cs`, `Controllers/RetellController.
   review it on the **Calls** screen and confirm or dismiss — the AI never books off a transfer
   (SRS §19). Requires an Anthropic API key (`Anthropic:ApiKey`); the feature no-ops without one.
   Confirm reuses the same capacity-checked booking path as the live AI tools.
-- **Security** — webhook and tool requests are verified with `X-Retell-Signature`
-  (HMAC-SHA256 of the raw body keyed with the API key).
+- **Security** — the agent presents the shared `VoiceAgent:Secret` as `X-Agent-Key`, and webhooks are
+  verified against the token LiveKit signs with the API secret, which covers a hash of the raw body.
 
 ### Setup
 
-1. Put your Retell API key in `backend/AiReceptionist.Api/appsettings.Local.json` (git-ignored):
-   `{ "Retell": { "ApiKey": "key_...", "WebhookBaseUrl": "" } }`
-2. Expose the API publicly (Retell rejects localhost URLs): `ngrok http 5200` or
-   `cloudflared tunnel --url http://localhost:5200`, then set `WebhookBaseUrl` to the public URL
-   and restart the API.
-3. In the super admin console: **Retell AI → Connect** on the organization.
-4. Buy or import a phone number in the Retell dashboard (or skip this and use the dashboard's
-   web test-call feature without a number).
-5. Enter that number in **Settings → AI Agent → Retell phone number**, in E.164 format
-   (`+15551234567`). Each sync points it at this tenant's agent, so inbound calls are answered;
-   a number is never bought automatically, and one number can only serve one organization.
-   If the number is not on the Retell account the sync says so and the agent is left untouched.
+1. Create a project at [cloud.livekit.io](https://cloud.livekit.io) and an API key, and put the URL, key
+   and secret in **LiveKit** in the super admin console. The agent worker needs the same three, plus
+   `VoiceAgent:Secret`, in `agent/.env.local`: see `agent/README.md`, which also covers hosting it.
+2. In the super admin console: **LiveKit → Connect** on the organization. **Test call** then opens a
+   browser call with its agent.
+3. Rent a number in LiveKit Cloud → Telephony → Phone Numbers (US only, and it cannot forward calls to a
+   person yet), or attach one from a carrier's SIP trunk.
+4. Enter that number on the organization in the super admin console, in E.164 format (`+15551234567`).
+   Saving routes it to the agent; a number is never bought automatically, and one number can only serve
+   one organization. If the number is not on the LiveKit project, saving says so.
+5. In LiveKit Cloud → Settings → Webhooks, point a webhook at
+   `https://<your-public-url>/api/v1/webhooks/livekit`.
 
 ## Secrets
 
 Never commit real keys. Override via environment variables, e.g. `JWT__SECRET`,
-`ConnectionStrings__AiDB`, `Retell__ApiKey`, `Anthropic__ApiKey`, `Smtp__Password`,
+`ConnectionStrings__AiDB`, `LiveKit__ApiSecret`, `Anthropic__ApiKey`, `Smtp__Password`,
 `STRIPE__SECRETKEY`, `STRIPE__WEBHOOKSECRET`.

@@ -119,9 +119,11 @@
      platform is industry-independent: behaviour adapts by configuration, not by code changes.</p>
 
   <h3>Runtime topology</h3>
-<pre>  Caller ──telephony──▶  Retell AI (STT · LLM · TTS)
-                            │  ├── live-call tool calls ──▶ POST /api/v1/ai/tools/{orgId}/*
-                            │  └── lifecycle webhooks   ──▶ POST /api/v1/webhooks/retell
+<pre>  Caller ──telephony──▶  LiveKit Cloud ──dispatch──▶ Voice agent (Node worker in /agent)
+                            │                         ├── call config  ──▶ GET  /api/v1/voice/agent/{orgId}/config
+                            │                         ├── tool calls   ──▶ POST /api/v1/ai/tools/{orgId}/*
+                            │                         └── call report  ──▶ POST /api/v1/voice/agent/{orgId}/calls
+                            └── webhooks  ──▶ POST /api/v1/webhooks/livekit
                             ▼
                      ASP.NET Core 8 Web API  ◀── REST/JWT ── React SPA (Vite)
                             │
@@ -158,7 +160,7 @@
     <tr><td>Data access</td><td>Dapper 2.1</td><td>Hand-written SQL; no ORM change-tracking overhead</td></tr>
     <tr><td>Database</td><td>SQL Server (<code>AiDB</code>)</td><td>Auto-created and migrated at startup</td></tr>
     <tr><td>Auth</td><td>JWT Bearer + refresh tokens</td><td>BCrypt password hashing</td></tr>
-    <tr><td>Voice</td><td>Retell AI</td><td>STT, LLM orchestration, TTS, telephony</td></tr>
+    <tr><td>Voice</td><td>LiveKit Agents (Node) + LiveKit Inference</td><td>Deepgram STT and TTS, Gemini LLM, LiveKit telephony</td></tr>
     <tr><td>Frontend</td><td>React 18, Vite 6</td><td>React Router, Zustand, TanStack Query</td></tr>
     <tr><td>Styling</td><td>Tailwind CSS v4</td><td>Design tokens in <code>index.css</code> <code>@theme</code></td></tr>
     <tr><td>Animation</td><td>Framer Motion</td><td>Card entry, mobile drawer</td></tr>
@@ -184,7 +186,8 @@
 │  │  ├─ PhoneUtil.cs             <span class="c">// phone canonicalisation</span>
 │  │  ├─ TenantTime.cs            <span class="c">// tz conversion + BusinessHours parser</span>
 │  │  ├─ SqlUtil.cs               <span class="c">// LIKE wildcard escaping</span>
-│  │  └─ RetellSignature.cs       <span class="c">// webhook HMAC + tool-call token</span>
+│  │  ├─ VoiceAgentKey.cs         <span class="c">// the agent's shared key</span>
+│  │  └─ LiveKitToken.cs          <span class="c">// access tokens + webhook verification</span>
 │  ├─ Controllers/                <span class="c">// 12 controllers — see section 08</span>
 │  ├─ Data/
 │  │  ├─ DbConnectionFactory.cs
@@ -196,8 +199,8 @@
 │     ├─ TokenService.cs
 │     ├─ PromptBuilderService.cs  <span class="c">// prompt / knowledge split</span>
 │     ├─ IndustryTemplates.cs     <span class="c">// per-trade behaviour</span>
-│     ├─ RetellService.cs         <span class="c">// provider sync + call backfill</span>
-│     └─ RetellSyncWorker.cs      <span class="c">// background queue consumer</span>
+│     ├─ LiveKitService.cs        <span class="c">// connect, re-sync, route numbers</span>
+│     └─ CallRecorder.cs          <span class="c">// writes finished calls</span>
 ├─ frontend/src/
 │  ├─ api/client.js               <span class="c">// axios + refresh interceptor</span>
 │  ├─ store/auth.js               <span class="c">// Zustand persisted session</span>
@@ -237,10 +240,10 @@
   <h3>Inbound provider traffic</h3>
   <p>Tool calls and webhooks arrive without a JWT, so the tenant is resolved differently:</p>
   <ul>
-    <li><strong>Tool calls</strong> — <code>orgId</code> is a path segment in the URL registered
-        with the provider, protected by a per-tenant token (section 12).</li>
-    <li><strong>Webhooks</strong> — resolved by looking up the payload's <code>agent_id</code>
-        against <code>AgentConfig.RetellAgentId</code> (section 13).</li>
+    <li><strong>Tool calls</strong> — <code>orgId</code> is a path segment in the URL the agent calls,
+        protected by the agent's shared key (section 12).</li>
+    <li><strong>Webhooks and phone calls</strong> — resolved by looking up the number dialled
+        against <code>AgentConfig.PhoneNumber</code> (section 13).</li>
   </ul>
 </section>
 
@@ -261,9 +264,9 @@
     <tr><td><code>Appointments</code></td><td>UTC <code>StartAt</code>/<code>EndAt</code>, <code>Status</code>, <code>PaymentStatus</code>, <code>Amount</code>, <code>ServiceAddress</code>, <code>IsEmergency</code>, <code>EmployeeId</code> (who is handling it); covering indexes on <code>(OrganizationId, StartAt)</code> and <code>(OrganizationId, EmployeeId, StartAt)</code></td></tr>
     <tr><td><code>Employees</code></td><td>The bookable roster. <code>WorkingHoursJson</code> (same shape as <code>BusinessHoursJson</code>; null = follows the business hours), <code>IsActive</code>. Slot capacity is how many of these are on duty and free, not one number per business</td></tr>
     <tr><td><code>EmployeeTimeOff</code></td><td>Inclusive local <code>StartDate</code>/<code>EndDate</code> per employee; treated as absent for availability</td></tr>
-    <tr><td><code>CallLogs</code></td><td><code>RetellCallId</code> (idempotency key), <code>Transcript</code>, <code>RecordingUrl</code>, <code>Summary</code>, <code>DurationSeconds</code></td></tr>
+    <tr><td><code>CallLogs</code></td><td><code>ExternalCallId</code> (the LiveKit room; idempotency key), <code>Transcript</code>, <code>RecordingUrl</code>, <code>Summary</code>, <code>DurationSeconds</code></td></tr>
     <tr><td><code>KnowledgeBase</code></td><td><code>Category</code> ∈ BusinessInfo · FAQ · Policy · EmergencyRule · Custom</td></tr>
-    <tr><td><code>AgentConfig</code></td><td>One per tenant (unique <code>OrganizationId</code>). Voice, language, greeting, transfer number, and provider ids: <code>RetellAgentId</code>, <code>RetellLlmId</code>, <code>RetellKnowledgeBaseId</code>, <code>LastSyncedAt</code></td></tr>
+    <tr><td><code>AgentConfig</code></td><td>One per tenant (unique <code>OrganizationId</code>). Voice, language, greeting, transfer number, <code>PhoneNumber</code>, <code>AgentId</code> (set while connected), <code>LastSyncedAt</code></td></tr>
     <tr><td><code>TimelineEvents</code></td><td>Per-customer activity feed; <code>Source</code> ∈ AI · User · System</td></tr>
     <tr><td><code>AuditLogs</code></td><td>Append-only; not deletable by tenant users</td></tr>
   </table>
@@ -414,12 +417,11 @@ Roles.Management = SuperAdmin, OrgAdmin, Manager                 <span class="c"
   <table>
     <tr><th style="width:44%">Endpoint</th><th>Purpose</th></tr>
     <tr><td><span class="tag get">GET</span><code>/calls</code> · <code>/calls/{id}</code> —</td><td>Call log with transcript, recording, summary</td></tr>
-    <tr><td><span class="tag post">POST</span><code>/calls/sync</code> —</td><td>Reconcile missing calls from the provider (section 13)</td></tr>
     <tr><td><span class="tag get">GET</span> <span class="tag put">PUT</span> <code>/settings/organization</code> M</td><td>Business profile, hours, timezone, concurrency</td></tr>
     <tr><td><span class="tag get">GET</span> <span class="tag put">PUT</span> <code>/settings/agent</code> M</td><td>Voice, language, greeting, transfer number. PUT preserves provider ids.</td></tr>
-    <tr><td><span class="tag get">GET</span><code>/retell/status</code> —</td><td>Connection state, agent/LLM/KB ids, last sync</td></tr>
-    <tr><td><span class="tag post">POST</span><code>/retell/sync</code> SA</td><td>Create or update the provider agent</td></tr>
-    <tr><td><span class="tag post">POST</span><code>/retell/disconnect</code> SA</td><td>Detach stored provider ids</td></tr>
+    <tr><td><span class="tag get">GET</span><code>/agent/status</code> —</td><td>Connection state, phone number, last sync</td></tr>
+    <tr><td><span class="tag post">POST</span><code>/platform/livekit/{orgId}/sync</code> SA</td><td>Connect or re-check the agent, route its number</td></tr>
+    <tr><td><span class="tag post">POST</span><code>/platform/livekit/{orgId}/disconnect</code> SA</td><td>Stop the agent answering</td></tr>
   </table>
 </section>
 
@@ -512,62 +514,40 @@ public record KnowledgeDocument(string Title, string Text);</pre>
 <section class="page-break">
   <h2>11 &nbsp;Voice provider integration (outbound)</h2>
 
-  <p><code>RetellService.SyncAgentAsync(orgId)</code> pushes a tenant's configuration to Retell AI.
-     It is guarded by a per-organization <code>SemaphoreSlim</code> so the manual button and the
-     background worker can never create duplicate resources.</p>
+  <p>LiveKit holds nothing about a tenant. One Node worker (<code>/agent</code>) is registered with the
+     project under an agent name, and LiveKit dispatches it into a room of its own for each call. As a
+     call starts, the worker asks this API for the tenant's whole call:</p>
+<pre>GET /api/v1/voice/agent/{orgId}/config           <span class="c">// browser test call: orgId in the dispatch</span>
+GET /api/v1/voice/agent/by-number/config?to=+1...  <span class="c">// phone call: the number dialled says whose</span></pre>
+  <p>The reply carries the prompt, the stages and their tools, the greeting, the voice and model ids,
+     and whether the account may be answered at all. So an edit in the dashboard is live on the very
+     next call, and there is no remote copy to drift. A tenant whose agent is not connected gets a
+     <code>404</code>, which the worker treats as a number that is not in service.</p>
 
-  <h3>Provider endpoints called</h3>
-  <table>
-    <tr><th style="width:42%">Endpoint</th><th>Used for</th></tr>
-    <tr><td><span class="tag post">POST</span><code>/create-retell-llm</code></td><td>First sync: prompt + tools + knowledge base ids</td></tr>
-    <tr><td><span class="tag put">PATCH</span><code>/update-retell-llm/{llm_id}</code></td><td>Subsequent syncs</td></tr>
-    <tr><td><span class="tag post">POST</span><code>/create-agent</code></td><td>First sync: voice, language, response engine, webhook</td></tr>
-    <tr><td><span class="tag put">PATCH</span><code>/update-agent/{agent_id}</code></td><td>Subsequent syncs</td></tr>
-    <tr><td><span class="tag post">POST</span><code>/create-knowledge-base</code></td><td>Multipart upload of reference documents</td></tr>
-    <tr><td><span class="tag del">DEL</span><code>/delete-knowledge-base/{kb_id}</code></td><td>Remove the superseded knowledge base</td></tr>
-    <tr><td><span class="tag post">POST</span><code>/v2/list-calls</code></td><td>Call reconciliation (section 13)</td></tr>
-  </table>
-  <p class="muted">Authenticated with <code>Authorization: Bearer {Retell:ApiKey}</code>. Provider
-     API calls are not separately billed; usage is billed per call minute.</p>
+  <h3>Connect, Re-sync, Disconnect</h3>
+  <p><code>LiveKitService.SyncAgentAsync(orgId)</code> checks the credentials, builds the tenant's call
+     once to prove it can be built, sets <code>AgentConfig.AgentId</code> and routes the phone number.
+     Disconnect clears <code>AgentId</code>.</p>
 
-  <h3>Sync sequence</h3>
-  <ol class="flow">
-    <li><strong>Guards</strong> — API key configured; <code>PublicBaseUrl</code> must not be
-        localhost (the provider rejects unreachable tool/webhook URLs).</li>
-    <li><strong>Knowledge base</strong> — build documents, upload as a new KB, capture its id.</li>
-    <li><strong>LLM</strong> — POST or PATCH with <code>general_prompt</code>,
-        <code>begin_message</code>, <code>general_tools</code>, <code>knowledge_base_ids</code>.</li>
-    <li><strong>Persist immediately</strong> — write ids to <code>AgentConfig</code> before doing
-        anything else, so a later failure cannot orphan a created resource.</li>
-    <li><strong>Delete the previous KB</strong> — only now, once the LLM no longer references it.</li>
-    <li><strong>Agent</strong> — POST or PATCH with voice, language,
-        <code>response_engine = { type: "retell-llm", llm_id }</code> and
-        <code>webhook_url</code>.</li>
-    <li><strong>Persist</strong> agent id and <code>LastSyncedAt</code>.</li>
-  </ol>
+  <h3>Telephony</h3>
+  <p>One dispatch rule, <code>frontly-receptionist</code>, serves every tenant's number and puts each
+     call in a <code>call-…</code> room with the agent. A rented number is routed by adding its id to the
+     rule's trunk ids, which is what LiveKit's dashboard does. <code>UpdatePhoneNumber</code> refuses the
+     documented field and answers <code>200</code> to the plural one without changing anything, so the
+     number's own record is read back before routing is believed.</p>
+  <p class="muted">Calls LiveKit's telephony API (<code>/twirp/livekit.SIP/*</code>,
+     <code>/twirp/livekit.PhoneNumberService/*</code>) with a short-lived token carrying a SIP admin grant.
+     LiveKit's own numbers are US only and cannot forward a call to a person yet; a number on a carrier's
+     SIP trunk can.</p>
 
-  <div class="card yellow">
-    <h4>Ordering is a correctness requirement, not style</h4>
-    <p>Create-then-swap-then-delete guarantees the agent always references a live knowledge base.
-       Deleting first would leave a window where the agent points at nothing. Persisting ids
-       immediately after creation prevents orphaned billable resources if the process dies
-       mid-sync.</p>
-  </div>
-
-  <h3>Provider-specific gotchas</h3>
+  <h3>Models and voices</h3>
   <ul>
-    <li><strong>E.164 only</strong> — transfer numbers must be <code>+15550100199</code>, no spaces.
-        <code>PhoneUtil.Normalize</code> is applied before sending. Fictional numbers (555 area
-        code) are rejected outright.</li>
-    <li><strong><code>transfer_call</code> requires <code>transfer_option</code></strong> —
-        omitting it fails schema validation.</li>
-    <li><strong>Only Retell platform voices are offered</strong> — <code>retell-Grace</code>,
-        <code>retell-Ashley</code>, <code>retell-Chloe</code>, <code>retell-Nico</code>
-        (<code>Shared/RetellVoices.cs</code>). <code>enable_expressive_mode</code> is on for every
-        tenant and Retell honours it for platform voices only, so <code>MapVoice</code> settles
-        anything else onto this set, matching older provider-prefixed ids by name.</li>
-    <li><strong>Knowledge bases are immutable once indexed</strong> — content changes mean creating
-        a new one and swapping.</li>
+    <li>Speech to text <code>deepgram/nova-3</code>, model <code>google/gemini-3-flash</code>, text to
+        speech <code>deepgram/aura-2</code>, through LiveKit Inference. Set by <code>LiveKit:Stt</code>,
+        <code>LiveKit:Llm</code> and <code>LiveKit:Tts</code>, so every agent moves at once.</li>
+    <li>Tenants choose from four voices (<code>Shared/AgentVoices.cs</code>, mirrored in
+        <code>Settings.jsx</code>). Ids kept from earlier voice lists resolve by name to the voice that
+        replaced them.</li>
   </ul>
 </section>
 
@@ -575,8 +555,8 @@ public record KnowledgeDocument(string Title, string Text);</pre>
 <section class="page-break">
   <h2>12 &nbsp;Live-call tool endpoints (inbound)</h2>
 
-  <p>During a call the model invokes HTTP functions registered on the LLM. These are what make the
-     AI factual — every slot and booking round-trips to AiDB.</p>
+  <p>During a call the agent invokes these HTTP functions. They are what make the AI factual — every
+     slot and booking round-trips to AiDB.</p>
 
   <table>
     <tr><th style="width:30%">Tool</th><th style="width:34%">Required arguments</th><th>Behaviour</th></tr>
@@ -587,28 +567,15 @@ public record KnowledgeDocument(string Title, string Text);</pre>
     <tr><td><code>reschedule_appointment</code></td><td>phone, name, new_time</td><td>Conflict-checked move</td></tr>
     <tr><td><code>check_appointment</code></td><td>phone</td><td>Next booking with status and payment status</td></tr>
   </table>
-  <p class="muted">Plus provider built-ins <code>end_call</code> and <code>transfer_call</code>.</p>
-  <p>There is deliberately no pricing tool. The service and product catalogues are uploaded to the
-     knowledge base on every sync, so the model already has them in context: a round-trip per price
-     question bought nothing but a silence in the middle of the answer. Prices are therefore as at
-     the last sync — stable enough for prices, and the catalogue document says out loud that stock
-     counts are an indication rather than a promise.</p>
+  <p class="muted">Plus <code>end_call</code> and <code>transfer_call</code>, which the worker handles
+     itself. Reference content (catalogues, FAQs, policies, hours) is served by the
+     <code>lookup_info</code> tool from this platform's own database.</p>
 
   <h3>Authentication — the important part</h3>
-  <div class="card red">
-    <h4>Tool calls are NOT signed by the provider</h4>
-    <p>Only webhooks carry <code>X-Retell-Signature</code>. Custom function calls are plain POSTs.
-       An early implementation validated a signature on tool calls and returned <code>401</code> to
-       every one of them — calls failed mid-conversation with "a technical error".</p>
-  </div>
-
-  <p>Because we generate the tool URLs during sync, the secret travels in the URL:</p>
-<pre>token = HMACSHA256(apiKey, $"tools:{orgId}")  → hex, first 32 chars
-
-https://host/api/v1/ai/tools/1/book_appointment?k=36e98a8ba82d...</pre>
-  <p>It is unguessable without the API key, scoped per tenant, and needs no storage.
-     <code>RetellSignature.AcceptToolCall</code> accepts a valid token <em>or</em> a valid
-     signature, and rejections log which credential was missing.</p>
+  <p>The worker presents the shared secret <code>VoiceAgent:Secret</code> as <code>X-Agent-Key</code> on
+     every request. It fails closed: with no secret of at least 32 characters configured, every call is
+     refused, because these endpoints read customer records and book or cancel appointments for
+     whichever organization the URL names.</p>
 
   <h3>Response contract</h3>
   <p>Return JSON whose <code>result</code> string is written <strong>as an instruction to the
@@ -624,75 +591,46 @@ https://host/api/v1/ai/tools/1/book_appointment?k=36e98a8ba82d...</pre>
 <section>
   <h2>13 &nbsp;Webhooks &amp; call reconciliation</h2>
 
-  <h3>Webhook — <code>POST /api/v1/webhooks/retell</code></h3>
-  <p>Anonymous, verified by <code>X-Retell-Signature</code> (HMAC-SHA256 of the raw body keyed with
-     the API key). The raw stream is read before deserialisation because the signature covers the
-     exact bytes.</p>
+  <h3>Call report — <code>POST /api/v1/voice/agent/{orgId}/calls</code></h3>
+  <p>As a call ends the worker sends its length, the transcript, an AI summary and the recording's
+     address, authenticated with <code>X-Agent-Key</code>. <code>CallRecorder</code> stores the call log,
+     matches the customer by phone and writes an <code>AiCall</code> timeline event. A call the agent
+     refused is not reported, because it is not a call the tenant used.</p>
 
-<pre>{ "event": "call_ended",
-  "call": { "call_id", "agent_id", "from_number", "transcript",
-            "recording_url", "start_timestamp", "end_timestamp",
-            "disconnection_reason", "call_analysis": { "call_summary" } } }</pre>
+  <h3>Webhook — <code>POST /api/v1/webhooks/livekit</code></h3>
+  <p>Anonymous, verified by the token LiveKit sends in <code>Authorization</code>: signed with the API
+     secret, with a <code>sha256</code> claim over the raw body. The raw stream is read before
+     deserialisation because the claim covers the exact bytes.</p>
 
-  <ul>
-    <li><code>call_ended</code> → store the call log, match the customer by phone, write an
-        <code>AiCall</code> timeline event.</li>
-    <li><code>call_analyzed</code> → attach the summary; falls back to storing the call if the
-        earlier event was missed.</li>
-    <li>Tenant resolved via <code>agent_id</code> → <code>AgentConfig</code>. Unknown agents are
-        acknowledged with <code>200</code> so the provider stops retrying.</li>
-    <li>Duplicate deliveries are suppressed by checking <code>RetellCallId</code> first.</li>
-  </ul>
-
-  <p><code>disconnection_reason</code> maps to status: <code>dial_no_answer</code> /
-     <code>dial_busy</code> / <code>dial_failed</code> → <em>Missed</em>;
-     <code>call_transfer</code> → <em>Transferred</em>; otherwise <em>Completed</em>.</p>
+<pre>{ "event": "participant_left", "createdAt": "...",
+  "room": { "name": "call-..." },
+  "participant": { "joinedAt": "...",
+                   "attributes": { "sip.trunkPhoneNumber", "sip.phoneNumber" } } }</pre>
 
   <div class="card teal">
-    <h4>Reconciliation — why webhooks alone are not enough</h4>
-    <p>Webhooks are fire-and-forget. If the API or tunnel is down when a call ends, that history is
-       lost permanently. <code>BackfillCallsAsync</code> pulls the last 100 calls for the tenant's
-       agent from <code>POST /v2/list-calls</code> and inserts any whose
-       <code>RetellCallId</code> is not already stored.</p>
-    <p>It runs <strong>automatically on API startup</strong> for every connected tenant, and on
-       demand via <code>POST /calls/sync</code>. Idempotent, so it is safe to run repeatedly.</p>
+    <h4>Why the report alone is not enough</h4>
+    <p>A worker can crash or be restarted mid-call, and until a call has a row its minutes do not exist.
+       LiveKit reports the phone caller leaving whatever became of the agent, so the call is recorded and
+       billed either way. Either can arrive first: each records the call or corrects the record it finds,
+       and <code>UX_CallLogs_Org_ExternalCallId</code> keeps it to one row. A call whose minutes are on a
+       closed billing period keeps the length it was invoiced at.</p>
   </div>
-  <p class="muted">Web test calls have no caller ID; <code>from_number</code> is stored as
-     <code>web-call</code> and cannot be auto-linked to a customer.</p>
+  <p class="muted">Web test calls have no caller ID; they are stored as <code>web-call</code> and cannot be
+     auto-linked to a customer, and no webhook covers them.</p>
 </section>
 
 <!-- 14 -->
 <section class="page-break">
   <h2>14 &nbsp;Background workers</h2>
 
-  <p><code>RetellSyncWorker</code> is a <code>BackgroundService</code> consuming an unbounded
-     <code>Channel&lt;int&gt;</code> of organization ids.</p>
-
-<pre>public interface IRetellSyncQueue {
-    void Enqueue(int orgId);
-    ChannelReader&lt;int&gt; Reader { get; }
-}</pre>
-
-  <h3>Producers</h3>
-  <p>Controllers call <code>_retellSync.Enqueue(orgId)</code> after any mutation that changes what
-     the AI should know: services, products, knowledge base entries, organization settings, agent
-     settings.</p>
-
-  <h3>Consumer behaviour</h3>
+  <p>There is no provider sync to queue: the voice agent reads each tenant's call as it starts. What
+     still runs in the background:</p>
   <ul>
-    <li>Skips tenants with no <code>RetellAgentId</code> — the worker never creates provider
-        resources implicitly; that is an explicit operator action.</li>
-    <li>On startup, enqueues every connected tenant (so a changed public URL propagates) and runs
-        call backfill for each.</li>
-    <li>Exceptions are logged and swallowed per item; one bad tenant cannot stop the loop.</li>
+    <li><code>CallIntentWorker</code> reads the transcript of each transferred call and stores a suggested
+        book, cancel or reschedule action for staff to confirm.</li>
+    <li>The billing workers total elapsed periods and act on what the customer owes.</li>
   </ul>
-
-  <div class="card yellow">
-    <h4>Scaling note</h4>
-    <p>The queue is in-process and non-durable — enqueued work is lost on restart, mitigated by the
-       startup re-sync. For horizontal scaling this should move to a distributed queue so the work
-       is executed exactly once across instances.</p>
-  </div>
+  <p>Exceptions are logged and swallowed per item; one bad tenant cannot stop the loop.</p>
 </section>
 
 <!-- 15 -->
@@ -802,7 +740,7 @@ SELECT ..., @Chosen, ... WHERE @Chosen IS NOT NULL;</pre>
     <tr><td>Booking outside hours</td><td>Rejected with the actual window in the message</td></tr>
     <tr><td>Closed day</td><td>"The business is closed on Sundays. Offer another day."</td></tr>
     <tr><td>Multiple matching appointments</td><td>Model is told to ask which one, with the list</td></tr>
-    <tr><td>Duplicate webhook</td><td><code>RetellCallId</code> existence check</td></tr>
+    <tr><td>Report and webhook for one call</td><td><code>ExternalCallId</code> existence check, then the unique index</td></tr>
     <tr><td>LIKE wildcards in caller speech</td><td><code>SqlUtil.EscapeLike</code></td></tr>
     <tr><td>Concurrent sync</td><td>Per-org semaphore</td></tr>
     <tr><td>Rotating tunnel URL</td><td>Startup re-sync of all connected tenants</td></tr>
@@ -854,11 +792,11 @@ SELECT ..., @Chosen, ... WHERE @Chosen IS NOT NULL;</pre>
     <tr><td><code>Jwt:AccessTokenMinutes</code></td><td>Default 15</td></tr>
     <tr><td><code>Jwt:RefreshTokenDays</code></td><td>Default 7</td></tr>
     <tr><td><code>Cors:AllowedOrigins</code></td><td>SPA origin allow-list</td></tr>
-    <tr><td><code>Retell:ApiKey</code></td><td>Bearer credential <em>and</em> HMAC key for inbound verification</td></tr>
-    <tr><td><code>Retell:ApiBaseUrl</code></td><td>Default <code>https://api.retellai.com</code></td></tr>
-    <tr><td><code>Retell:WebhookBaseUrl</code></td><td><strong>Public HTTPS base</strong> for tool and webhook URLs. Must not be localhost.</td></tr>
-    <tr><td><code>Retell:DefaultVoiceId</code></td><td>Fallback voice</td></tr>
-    <tr><td><code>Retell:VerifySignature</code></td><td>Set false only for local testing</td></tr>
+    <tr><td><code>LiveKit:Url</code> · <code>ApiKey</code> · <code>ApiSecret</code></td><td>Seed the platform connection on first run; managed in the super admin console after that</td></tr>
+    <tr><td><code>LiveKit:DefaultVoiceId</code></td><td>Fallback voice</td></tr>
+    <tr><td><code>LiveKit:AgentName</code></td><td>Must match <code>AGENT_NAME</code> in the worker</td></tr>
+    <tr><td><code>LiveKit:Stt</code> · <code>Llm</code> · <code>Tts</code></td><td>LiveKit Inference model ids</td></tr>
+    <tr><td><code>VoiceAgent:Secret</code></td><td>The worker's <code>X-Agent-Key</code>; 32+ characters</td></tr>
   </table>
 
   <div class="card red">
@@ -894,10 +832,10 @@ npm run dev</pre>
   </table>
 
   <h3>Exposing the API for voice integration</h3>
-  <p>The provider must reach this API over public HTTPS.</p>
-<pre>ngrok http 5200          <span class="c"># then set Retell:WebhookBaseUrl to the https URL</span></pre>
-  <p>Restart the API afterwards — the startup worker re-syncs every connected tenant so the agent
-     picks up the new URLs. Free tunnel URLs rotate on restart, so this is a routine step.</p>
+  <p>The worker connects out to LiveKit, so it needs no tunnel, and reaches the API at
+     <code>FRONTLY_API_BASE_URL</code>. LiveKit's webhook must reach this API over public HTTPS.</p>
+<pre>ngrok http 5200          <span class="c"># then set the webhook in LiveKit Cloud → Settings → Webhooks</span></pre>
+  <p>Free tunnel URLs rotate on restart, so the webhook address needs updating when one does.</p>
 
   <h3>Troubleshooting</h3>
   <table>

@@ -13,9 +13,8 @@ namespace AiReceptionist.SuperAdmin.Controllers;
 /// Tenants supply their own facts (services, hours, knowledge base); they do not get to rewrite
 /// the receptionist.
 ///
-/// Saving stores the wording and stops there. Rolling it out to a live agent is a separate,
-/// deliberate act on the Retell AI screen — one platform-wide button that rewrote every tenant's
-/// agent would put a bad edit in front of every caller before anyone had read it back.
+/// The agent reads the wording as each call starts, so saving is what rolls it out: every connected
+/// agent uses it from its next call. The preview is there so it can be read back first.
 /// </summary>
 [Route("prompt")]
 public class PromptController : PlatformControllerBase

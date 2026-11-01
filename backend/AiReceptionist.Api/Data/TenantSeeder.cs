@@ -137,7 +137,7 @@ public static class TenantSeeder
         await db.ExecuteAsync(@"
             INSERT INTO AgentConfig (OrganizationId, Voice, Language, Greeting, TransferNumber,
                                      Enabled, EnabledToolsJson)
-            VALUES (@orgId, 'retell-Grace', 'en-US', @Greeting, @transfer, 1, @tools);",
+            VALUES (@orgId, 'aura-athena', 'en-US', @Greeting, @transfer, 1, @tools);",
             new
             {
                 orgId, t.Greeting,

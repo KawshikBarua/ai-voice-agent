@@ -39,6 +39,7 @@ const config: AgentConfig = {
 
 let ended = 0;
 const controls: CallControls = {
+  transferred: false,
   call: { orgId: 7, callId: 'room-1', fromNumber: '+15550001111' },
   endCall: () => void ended++,
   transfer: async (to) => `transferred to ${to}`,
@@ -87,7 +88,7 @@ test('a handoff moves to the next stage and carries the conversation with it', a
   assert.match(result.agent.instructions, /SCHEDULING/);
 });
 
-test('a custom tool posts the Retell-shaped request to the Frontly API with the agent key', async () => {
+test('a custom tool posts its request to the Frontly API with the agent key', async () => {
   process.env.FRONTLY_API_BASE_URL = 'http://api.test/';
   process.env.FRONTLY_AGENT_KEY = 'k'.repeat(40);
   const sent: { url: string; init: RequestInit }[] = [];

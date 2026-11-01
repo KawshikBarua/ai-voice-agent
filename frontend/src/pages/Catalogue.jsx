@@ -22,7 +22,7 @@ function SyncNote() {
     <p className="mb-5 max-w-2xl text-sm text-ink-soft">
       These feed the “Services and pricing” and “Product catalogue” documents your AI reads on
       calls, and are the source of truth for the quote tools — so the AI never invents a price.
-      Changes re-sync to Retell automatically.
+      Your AI agent uses changes from its next call.
     </p>
   )
 }

@@ -3,7 +3,7 @@ import { useInfiniteQuery, useQuery, useMutation, useQueryClient } from '@tansta
 import { AnimatePresence, MotionConfig, motion } from 'framer-motion'
 import { api, unwrap } from '../api/client'
 import {
-  Card, Chip, Chevron, Avatar, EmptyState, PageHeader, PillButton, compactAction,
+  Card, Chip, Chevron, Avatar, EmptyState, PageHeader, PillButton,
   tableHead, tableCell, tableScroller,
 } from '../components/ui'
 import { DESKTOP, useLoadMore, useMediaQuery } from '../lib/hooks'
@@ -184,7 +184,6 @@ function CallCards({ calls, expanded, onToggle, detail, suggestionByCall }) {
 }
 
 export default function Calls() {
-  const qc = useQueryClient()
   const [expanded, setExpanded] = useState(null)
   const isDesktop = useMediaQuery(DESKTOP)
 
@@ -196,11 +195,12 @@ export default function Calls() {
       api.get('/calls', { params: { cursor: pageParam ?? undefined, pageSize: PAGE_SIZE }, signal }).then(unwrap),
     initialPageParam: null,
     getNextPageParam: (last) => last.nextCursor ?? undefined,
+    // A call lands here by itself as it ends, so an open page picks it up.
+    refetchInterval: 60_000,
   })
   const { data, isLoading, isError, isFetchingNextPage } = list
   const calls = data?.pages.flatMap((p) => p.items) ?? []
 
-  // Under ['calls'] so a sync, which invalidates that key, refreshes an open call as well.
   const { data: detail } = useQuery({
     queryKey: ['calls', 'detail', expanded],
     enabled: !!expanded,
@@ -215,20 +215,6 @@ export default function Calls() {
   const suggestionByCall = {}
   for (const s of suggestions ?? []) suggestionByCall[s.callLogId] = s
 
-  // Webhooks can be missed (tunnel down, API restarting) — this reconciles from Retell.
-  const sync = useMutation({
-    mutationFn: () => api.post('/calls/sync').then((r) => r.data),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['calls'] })
-      qc.invalidateQueries({ queryKey: ['sidebar-counts'] })
-      qc.invalidateQueries({ queryKey: ['dashboard'] })
-      // A sync can correct call lengths, which moves the minutes; and it is a sync, so the
-      // dashboard's "Synced … ago" should say so.
-      qc.invalidateQueries({ queryKey: ['billing-usage'] })
-      qc.invalidateQueries({ queryKey: ['call-sync-status'] })
-    },
-  })
-
   const { scrollerRef, sentinelRef } = useLoadMore(list, { contained: isDesktop, count: calls.length })
 
   const toggle = (id) => setExpanded((cur) => (cur === id ? null : id))
@@ -238,29 +224,12 @@ export default function Calls() {
   return (
     <MotionConfig reducedMotion="user">
       <div className="mx-auto max-w-5xl">
-        <PageHeader
-          title="Calls"
-          action={
-            <PillButton variant="outline" className={compactAction}
-              onClick={() => sync.mutate()} disabled={sync.isPending}>
-              {sync.isPending ? 'Syncing…' : 'Sync'}
-            </PillButton>
-          }
-        />
+        <PageHeader title="Calls" />
 
         <Card>
-          {sync.isSuccess && (
-            <p className="mb-3 rounded-2xl bg-mint px-4 py-2.5 text-sm font-medium">{sync.data?.message}</p>
-          )}
-          {sync.isError && (
-            <p className="mb-3 rounded-2xl bg-danger-soft px-4 py-2.5 text-sm font-medium text-danger">
-              {sync.error?.response?.data?.message ?? 'Could not reach Retell.'}
-            </p>
-          )}
-
           {isError && <EmptyState message="Couldn't load calls. Please try again." />}
           {empty && (
-            <EmptyState message="No calls yet. Calls handled by the AI agent appear here — use “Sync from Retell” if a call is missing." />
+            <EmptyState message="No calls yet. Calls handled by the AI agent appear here as they end." />
           )}
           {isLoading && !isDesktop && <EmptyState message="Loading calls…" />}
 

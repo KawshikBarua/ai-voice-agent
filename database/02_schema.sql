@@ -197,7 +197,7 @@ CREATE TABLE CallLogs (
     Id INT IDENTITY PRIMARY KEY,
     OrganizationId INT NOT NULL REFERENCES Organizations(Id),
     CustomerId INT NULL REFERENCES Customers(Id),
-    RetellCallId NVARCHAR(100) NULL,
+    ExternalCallId NVARCHAR(100) NULL,
     FromNumber NVARCHAR(50) NOT NULL,
     Direction NVARCHAR(20) NOT NULL DEFAULT 'Inbound',
     Status NVARCHAR(30) NOT NULL DEFAULT 'Completed', -- Completed | Missed | Transferred
@@ -215,7 +215,7 @@ GO
 -- NULL means not yet counted. Minutes used to be totalled purely by StartedAt falling
 -- inside the window being closed, which silently lost any row that arrived after that
 -- close had run — a call still in progress at a period boundary, or a batch backfilled
--- from Retell afterwards. Stamping the row makes "counted" a property of the call rather
+-- afterwards. Stamping the row makes "counted" a property of the call rather
 -- than of the clock, so a late arrival is swept into the next close instead of nobody's.
 --
 -- The backfill sits inside the same IF so it runs exactly once: every call within a period
@@ -239,7 +239,7 @@ BEGIN
 END
 GO
 
--- Retell retries a webhook until it is acknowledged, and two deliveries of the same
+-- The agent's report and LiveKit's webhook both describe the same call, and two deliveries of it
 -- call_ended can be in flight at once. Deduplication was a read-then-insert with nothing
 -- behind it, so both could pass the check and both insert — billing the call twice.
 -- Any duplicate already on record is one call counted twice, so the later rows are
@@ -247,17 +247,17 @@ GO
 UPDATE cl SET IsDeleted = 1
 FROM CallLogs cl
 JOIN (
-    SELECT Id, ROW_NUMBER() OVER (PARTITION BY OrganizationId, RetellCallId ORDER BY Id) AS Seq
+    SELECT Id, ROW_NUMBER() OVER (PARTITION BY OrganizationId, ExternalCallId ORDER BY Id) AS Seq
     FROM CallLogs
-    WHERE RetellCallId IS NOT NULL AND IsDeleted = 0
+    WHERE ExternalCallId IS NOT NULL AND IsDeleted = 0
 ) ranked ON ranked.Id = cl.Id
 WHERE ranked.Seq > 1;
 GO
 
-IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'UX_CallLogs_Org_RetellCallId')
-CREATE UNIQUE INDEX UX_CallLogs_Org_RetellCallId
-ON CallLogs (OrganizationId, RetellCallId)
-WHERE RetellCallId IS NOT NULL AND IsDeleted = 0;
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'UX_CallLogs_Org_ExternalCallId')
+CREATE UNIQUE INDEX UX_CallLogs_Org_ExternalCallId
+ON CallLogs (OrganizationId, ExternalCallId)
+WHERE ExternalCallId IS NOT NULL AND IsDeleted = 0;
 GO
 
 -- The period close claims rows with this; the live usage figure counts them.
@@ -364,14 +364,12 @@ IF OBJECT_ID('AgentConfig') IS NULL
 CREATE TABLE AgentConfig (
     Id INT IDENTITY PRIMARY KEY,
     OrganizationId INT NOT NULL UNIQUE REFERENCES Organizations(Id),
-    Voice NVARCHAR(100) NOT NULL DEFAULT 'retell-Grace',
+    Voice NVARCHAR(100) NOT NULL DEFAULT 'aura-athena',
     Language NVARCHAR(20) NOT NULL DEFAULT 'en-US',
     Greeting NVARCHAR(1000) NOT NULL DEFAULT '',
     TransferNumber NVARCHAR(50) NULL,
-    RetellAgentId NVARCHAR(100) NULL,
-    RetellLlmId NVARCHAR(100) NULL,
-    RetellKnowledgeBaseId NVARCHAR(100) NULL,
-    RetellPhoneNumber NVARCHAR(50) NULL,
+    AgentId NVARCHAR(100) NULL,
+    PhoneNumber NVARCHAR(50) NULL,
     LastSyncedAt DATETIME2 NULL,
     Enabled BIT NOT NULL DEFAULT 1,
     EnabledToolsJson NVARCHAR(MAX) NOT NULL DEFAULT '[]',
@@ -404,16 +402,15 @@ CREATE TABLE AuditLogs (
 );
 GO
 
--- Single platform-wide Retell connection (one shared account for every tenant).
--- Managed centrally by SuperAdmin; empty fields fall back to appsettings (Retell:*).
-IF OBJECT_ID('RetellConnection') IS NULL
-CREATE TABLE RetellConnection (
+-- Single platform-wide LiveKit connection (one project for every tenant).
+-- Managed centrally by SuperAdmin; empty fields fall back to appsettings (LiveKit:*).
+IF OBJECT_ID('LiveKitConnection') IS NULL
+CREATE TABLE LiveKitConnection (
     Id INT IDENTITY PRIMARY KEY,
+    Url NVARCHAR(300) NULL,
     ApiKey NVARCHAR(300) NULL,
-    ApiBaseUrl NVARCHAR(300) NOT NULL DEFAULT 'https://api.retellai.com',
-    WebhookBaseUrl NVARCHAR(500) NULL,
+    ApiSecret NVARCHAR(300) NULL,
     DefaultVoiceId NVARCHAR(100) NULL,
-    VerifySignature BIT NOT NULL DEFAULT 1,
     ModifiedAt DATETIME2 NULL,
     ModifiedByUserId INT NULL
 );

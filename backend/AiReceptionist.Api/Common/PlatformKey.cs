@@ -9,7 +9,7 @@ namespace AiReceptionist.Api.Common;
 /// Authenticates the super admin console (AiReceptionist.SuperAdmin) to this API's platform
 /// endpoints with a shared secret in <c>X-Platform-Key</c>.
 ///
-/// These endpoints rotate the Retell credential and re-point any tenant's agent, so they fail
+/// These endpoints rotate the LiveKit credentials and re-point any tenant's agent, so they fail
 /// closed: with no key configured they are unavailable rather than open. A JWT is deliberately
 /// not used — the console is a separate application with its own cookie session and no tenant
 /// context to put in a token.

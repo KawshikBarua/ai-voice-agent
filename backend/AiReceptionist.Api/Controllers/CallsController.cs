@@ -13,76 +13,25 @@ namespace AiReceptionist.Api.Controllers;
 public class CallsController : ControllerBase
 {
     private readonly ICallRepository _calls;
-    private readonly IRetellService _retell;
     private readonly ITenantProvider _tenant;
     private readonly ICallActionSuggestionRepository _suggestions;
     private readonly ISettingsRepository _settings;
     private readonly IAiToolsRepository _ai;
     private readonly ICustomerRepository _customers;
     private readonly IAppointmentRepository _appointments;
-    private readonly CallSyncStatus _syncStatus;
 
-    public CallsController(ICallRepository calls, IRetellService retell, ITenantProvider tenant,
+    public CallsController(ICallRepository calls, ITenantProvider tenant,
         ICallActionSuggestionRepository suggestions, ISettingsRepository settings, IAiToolsRepository ai,
-        ICustomerRepository customers, IAppointmentRepository appointments, CallSyncStatus syncStatus)
+        ICustomerRepository customers, IAppointmentRepository appointments)
     {
         _calls = calls;
-        _retell = retell;
         _tenant = tenant;
         _suggestions = suggestions;
         _settings = settings;
         _ai = ai;
         _customers = customers;
         _appointments = appointments;
-        _syncStatus = syncStatus;
     }
-
-    /// <summary>Imports any calls Retell recorded that never reached us via webhook
-    /// (tunnel down, API restarting, webhook retry exhausted), and checks every recorded call's
-    /// length against Retell's, correcting any that were recorded wrong.</summary>
-    [HttpPost("sync")]
-    [Authorize(Roles = Roles.Staff)]
-    public async Task<IActionResult> Sync(CancellationToken ct)
-    {
-        var result = await _retell.BackfillCallsAsync(_tenant.OrganizationId, deep: true, ct);
-        // "Last synced" means exactly that, however it happened. The automatic schedule is left
-        // alone: a manual sync does not buy the next one more time, and pretending otherwise
-        // would make the countdown lie about when the agent's own import runs.
-        _syncStatus.LastRunAt = DateTime.UtcNow;
-
-        var parts = new List<string>();
-        if (result.Imported > 0) parts.Add($"imported {result.Imported} call(s)");
-        if (result.Corrected > 0) parts.Add($"corrected the length of {result.Corrected} call(s)");
-        var message = parts.Count == 0
-            ? "Everything matches Retell. No new calls found."
-            : $"From Retell: {string.Join(" and ", parts)}.";
-
-        return Ok(ApiResponse<object>.Ok(new
-        {
-            imported = result.Imported,
-            corrected = result.Corrected,
-            inProgress = result.InProgress,
-            invoicedMismatches = result.InvoicedMismatches,
-        }, message));
-    }
-
-    /// <summary>
-    /// The automatic import's schedule, for the dashboard's countdown.
-    ///
-    /// <c>secondsUntilNext</c> is computed here rather than left to the browser: a countdown
-    /// derived from an absolute timestamp is wrong by however far the reader's clock is off, and
-    /// on a machine with a badly set clock that is minutes, not seconds.
-    /// </summary>
-    [HttpGet("sync/status")]
-    public IActionResult SyncStatus() =>
-        Ok(ApiResponse<object>.Ok(new
-        {
-            intervalSeconds = (int)_syncStatus.Interval.TotalSeconds,
-            secondsUntilNext = _syncStatus.SecondsUntilNext,
-            lastRunAt = _syncStatus.LastRunAt,
-            nextRunAt = _syncStatus.NextRunAt,
-            lastImported = _syncStatus.LastImported,
-        }));
 
     [HttpGet]
     public async Task<IActionResult> List([FromQuery] string? cursor, [FromQuery] int pageSize = 20)

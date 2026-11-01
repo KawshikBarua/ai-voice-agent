@@ -166,7 +166,7 @@ public static class ScenarioSeeder
                 (@orgId, 'Tom Becker', '+1 555 010 0153');
 
                 INSERT INTO AgentConfig (OrganizationId, Voice, Language, Greeting, TransferNumber, Enabled, EnabledToolsJson)
-                VALUES (@orgId, 'retell-Grace', 'en-US',
+                VALUES (@orgId, 'aura-athena', 'en-US',
                         N'Thanks for calling Harbor Lane Auto Repair — you''re through to our assistant. How can I help?',
                         '+1 555 010 0199', 1,
                         '[""identify_customer"",""check_availability"",""book_appointment"",""cancel_appointment"",""reschedule_appointment"",""check_appointment""]');",

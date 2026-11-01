@@ -4,7 +4,7 @@ namespace AiReceptionist.Api.Common;
 
 /// <summary>Canonical phone format: optional leading '+' followed by digits only
 /// (e.g. "+1 555-010-0777" → "+15550100777"). Applied at every write and lookup so
-/// Retell's E.164 numbers, dictated numbers and hand-typed numbers all match.</summary>
+/// The phone network's E.164 numbers, dictated numbers and hand-typed numbers all match.</summary>
 public static class PhoneUtil
 {
     // '+', a non-zero country code, then 7-14 more digits (E.164 caps the total at 15).

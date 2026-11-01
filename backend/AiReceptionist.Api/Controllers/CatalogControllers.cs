@@ -15,15 +15,12 @@ public class ServicesController : ControllerBase
     private readonly ICatalogRepository _catalog;
     private readonly ITenantProvider _tenant;
     private readonly IAuditRepository _audit;
-    private readonly IRetellSyncQueue _retellSync;
 
-    public ServicesController(ICatalogRepository catalog, ITenantProvider tenant, IAuditRepository audit,
-        IRetellSyncQueue retellSync)
+    public ServicesController(ICatalogRepository catalog, ITenantProvider tenant, IAuditRepository audit)
     {
         _catalog = catalog;
         _tenant = tenant;
         _audit = audit;
-        _retellSync = retellSync;
     }
 
     [HttpGet]
@@ -38,7 +35,6 @@ public class ServicesController : ControllerBase
         service.OrganizationId = _tenant.OrganizationId;
         service.Id = await _catalog.CreateServiceAsync(service);
         await _audit.LogAsync(_tenant.OrganizationId, _tenant.UserId, "ServiceCreated", $"ServiceId={service.Id}");
-        _retellSync.Enqueue(_tenant.OrganizationId);
         return Ok(ApiResponse<Service>.Ok(service, "Service created successfully."));
     }
 
@@ -49,7 +45,6 @@ public class ServicesController : ControllerBase
         service.Id = id;
         service.OrganizationId = _tenant.OrganizationId;
         await _catalog.UpdateServiceAsync(service);
-        _retellSync.Enqueue(_tenant.OrganizationId);
         return Ok(ApiResponse<Service>.Ok(service, "Service updated successfully."));
     }
 
@@ -58,7 +53,6 @@ public class ServicesController : ControllerBase
     public async Task<IActionResult> Delete(int id)
     {
         await _catalog.DeleteServiceAsync(_tenant.OrganizationId, id);
-        _retellSync.Enqueue(_tenant.OrganizationId);
         return Ok(ApiResponse<object>.Ok(new { }, "Service deleted."));
     }
 }
@@ -71,15 +65,12 @@ public class ProductsController : ControllerBase
     private readonly ICatalogRepository _catalog;
     private readonly ITenantProvider _tenant;
     private readonly IAuditRepository _audit;
-    private readonly IRetellSyncQueue _retellSync;
 
-    public ProductsController(ICatalogRepository catalog, ITenantProvider tenant, IAuditRepository audit,
-        IRetellSyncQueue retellSync)
+    public ProductsController(ICatalogRepository catalog, ITenantProvider tenant, IAuditRepository audit)
     {
         _catalog = catalog;
         _tenant = tenant;
         _audit = audit;
-        _retellSync = retellSync;
     }
 
     [HttpGet]
@@ -94,7 +85,6 @@ public class ProductsController : ControllerBase
         product.OrganizationId = _tenant.OrganizationId;
         product.Id = await _catalog.CreateProductAsync(product);
         await _audit.LogAsync(_tenant.OrganizationId, _tenant.UserId, "ProductCreated", $"ProductId={product.Id}");
-        _retellSync.Enqueue(_tenant.OrganizationId);
         return Ok(ApiResponse<Product>.Ok(product, "Product created successfully."));
     }
 
@@ -106,7 +96,6 @@ public class ProductsController : ControllerBase
         product.OrganizationId = _tenant.OrganizationId;
         await _catalog.UpdateProductAsync(product);
         await _audit.LogAsync(_tenant.OrganizationId, _tenant.UserId, "ProductUpdated", $"ProductId={id}");
-        _retellSync.Enqueue(_tenant.OrganizationId);
         return Ok(ApiResponse<Product>.Ok(product, "Product updated successfully."));
     }
 
@@ -115,7 +104,6 @@ public class ProductsController : ControllerBase
     public async Task<IActionResult> Delete(int id)
     {
         await _catalog.DeleteProductAsync(_tenant.OrganizationId, id);
-        _retellSync.Enqueue(_tenant.OrganizationId);
         return Ok(ApiResponse<object>.Ok(new { }, "Product deleted."));
     }
 }

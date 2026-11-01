@@ -17,17 +17,15 @@ public class KnowledgeBaseController : ControllerBase
     private readonly IKnowledgeLookupService _lookup;
     private readonly ITenantProvider _tenant;
     private readonly IAuditRepository _audit;
-    private readonly IRetellSyncQueue _retellSync;
 
     public KnowledgeBaseController(IKnowledgeRepository knowledge, IPromptBuilderService prompts,
-        IKnowledgeLookupService lookup, ITenantProvider tenant, IAuditRepository audit, IRetellSyncQueue retellSync)
+        IKnowledgeLookupService lookup, ITenantProvider tenant, IAuditRepository audit)
     {
         _knowledge = knowledge;
         _prompts = prompts;
         _lookup = lookup;
         _tenant = tenant;
         _audit = audit;
-        _retellSync = retellSync;
     }
 
     [HttpGet]
@@ -80,7 +78,6 @@ public class KnowledgeBaseController : ControllerBase
         entry.OrganizationId = _tenant.OrganizationId;
         entry.Id = await _knowledge.CreateAsync(entry);
         await _audit.LogAsync(_tenant.OrganizationId, _tenant.UserId, "KnowledgeBaseUpdated", $"EntryId={entry.Id}");
-        _retellSync.Enqueue(_tenant.OrganizationId);
         return Ok(ApiResponse<KnowledgeBaseEntry>.Ok(entry, "Knowledge base entry created."));
     }
 
@@ -92,7 +89,6 @@ public class KnowledgeBaseController : ControllerBase
         entry.OrganizationId = _tenant.OrganizationId;
         await _knowledge.UpdateAsync(entry);
         await _audit.LogAsync(_tenant.OrganizationId, _tenant.UserId, "KnowledgeBaseUpdated", $"EntryId={id}");
-        _retellSync.Enqueue(_tenant.OrganizationId);
         return Ok(ApiResponse<KnowledgeBaseEntry>.Ok(entry, "Knowledge base entry updated."));
     }
 
@@ -101,7 +97,6 @@ public class KnowledgeBaseController : ControllerBase
     public async Task<IActionResult> Delete(int id)
     {
         await _knowledge.DeleteAsync(_tenant.OrganizationId, id);
-        _retellSync.Enqueue(_tenant.OrganizationId);
         return Ok(ApiResponse<object>.Ok(new { }, "Knowledge base entry deleted."));
     }
 }

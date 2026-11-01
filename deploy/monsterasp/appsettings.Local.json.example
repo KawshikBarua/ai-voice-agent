@@ -21,10 +21,11 @@
     "AdminPassword": "__ADMIN_PASSWORD__",
     "SuperAdminPassword": "__SUPERADMIN_PASSWORD__"
   },
-  "Retell": {
-    "_": "Empty on purpose. With a key, every start of this copy syncs its agents to Retell and points their webhooks here, away from your local copy. Add one deliberately — ideally from a separate Retell workspace — once the site works.",
+  "LiveKit": {
+    "_": "Empty on purpose. Add a project's keys deliberately — ideally a separate LiveKit project — once the site works. This host cannot run the voice agent itself: that is the Node worker in /agent.",
+    "Url": "",
     "ApiKey": "",
-    "WebhookBaseUrl": ""
+    "ApiSecret": ""
   },
   "Stripe": {
     "_": "Test-mode keys only (sk_test_...), if any.",

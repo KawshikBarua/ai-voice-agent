@@ -23,15 +23,13 @@ public class EmployeesController : ControllerBase
     private readonly IEmployeeRepository _employees;
     private readonly ITenantProvider _tenant;
     private readonly IAuditRepository _audit;
-    private readonly IRetellSyncQueue _retellSync;
 
     public EmployeesController(IEmployeeRepository employees, ITenantProvider tenant,
-        IAuditRepository audit, IRetellSyncQueue retellSync)
+        IAuditRepository audit)
     {
         _employees = employees;
         _tenant = tenant;
         _audit = audit;
-        _retellSync = retellSync;
     }
 
     [HttpGet]
@@ -49,7 +47,6 @@ public class EmployeesController : ControllerBase
         employee.Id = await _employees.CreateAsync(employee);
 
         await _audit.LogAsync(_tenant.OrganizationId, _tenant.UserId, "EmployeeAdded", employee.Name);
-        _retellSync.Enqueue(_tenant.OrganizationId);
         return Ok(ApiResponse<Employee>.Ok(employee, $"{employee.Name} added to the team."));
     }
 
@@ -66,7 +63,6 @@ public class EmployeesController : ControllerBase
             return NotFound(ApiResponse<object>.Fail("Team member not found."));
 
         await _audit.LogAsync(_tenant.OrganizationId, _tenant.UserId, "EmployeeUpdated", employee.Name);
-        _retellSync.Enqueue(_tenant.OrganizationId);
         return Ok(ApiResponse<Employee>.Ok(employee, "Team member updated."));
     }
 
@@ -89,7 +85,6 @@ public class EmployeesController : ControllerBase
                 "or mark them inactive to stop new bookings."));
 
         await _audit.LogAsync(_tenant.OrganizationId, _tenant.UserId, "EmployeeRemoved", employee.Name);
-        _retellSync.Enqueue(_tenant.OrganizationId);
         return Ok(ApiResponse<object>.Ok(new { }, $"{employee.Name} removed from the team."));
     }
 

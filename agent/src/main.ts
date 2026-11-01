@@ -4,11 +4,12 @@
 
 import { type JobContext, ServerOptions, cli, defineAgent, inference, voice } from '@livekit/agents';
 import { EnhancerModel, audioEnhancement } from '@livekit/plugins-ai-coustics';
-import { ParticipantKind } from '@livekit/rtc-node';
+import { ParticipantKind, RoomEvent } from '@livekit/rtc-node';
 import dotenv from 'dotenv';
 import { SipClient } from 'livekit-server-sdk';
 import { fileURLToPath } from 'node:url';
-import { type AgentConfig, type CallInfo, fetchAgentConfig, fetchAgentConfigByNumber } from './frontly.ts';
+import { summarizeCall, transcriptOf, uploadRecording } from './call-report.ts';
+import { type AgentConfig, type CallInfo, fetchAgentConfig, fetchAgentConfigByNumber, reportCall } from './frontly.ts';
 import { type CallControls, createStageAgent } from './receptionist.ts';
 
 dotenv.config({ path: '.env.local', quiet: true });
@@ -33,6 +34,7 @@ export default defineAgent({
     // they dialled is the only thing that tells one tenant's number from another's.
     await ctx.connect();
     const caller = await ctx.waitForParticipant();
+    const startedAtMs = Date.now();
     const call: CallInfo = {
       orgId: 0,
       callId: ctx.room.name || ctx.job.id,
@@ -40,6 +42,11 @@ export default defineAgent({
       fromNumber: caller.attributes['sip.phoneNumber'] || undefined,
       toNumber: caller.attributes['sip.trunkPhoneNumber'] || undefined,
     };
+
+    // What the phone network told us about this call: it decides the tenant, so it is worth seeing.
+    const sipAttributes = Object.entries(caller.attributes).filter(([name]) => name.startsWith('sip.'));
+    if (sipAttributes.length)
+      console.info(`[${call.callId}] ${sipAttributes.map(([name, value]) => `${name}=${value}`).join(' ')}`);
 
     const config = await configForCall(ctx.job.metadata, call.toNumber);
     if (!config) {
@@ -56,8 +63,8 @@ export default defineAgent({
 
     const session = createSession(config.models, config.language.split('-')[0]!.toLowerCase());
 
-    // One line per model call, for tuning latency and the prompt size Retell-style token surcharges
-    // would bill on: time to first token, time to first audio, and how long end-of-turn waited.
+    // One line per model call, for tuning latency and prompt size: time to first token, time to
+    // first audio, and how long end-of-turn waited.
     session.on(voice.AgentSessionEventTypes.MetricsCollected, ({ metrics }) => {
       if (metrics.type === 'llm_metrics')
         console.info(`[${call.callId}] llm first token ${Math.round(metrics.ttftMs)} ms, done ${Math.round(metrics.durationMs)} ms, ` +
@@ -71,11 +78,16 @@ export default defineAgent({
     const controls = callControls(ctx, session, call);
     hangUpOnSilence(session, controls);
 
+    // A refused call is not one the tenant used, so only an answered one is reported.
+    if (config.allowed) reportWhenOver(ctx, session, config, call, controls, caller.identity, startedAtMs);
+
     await session.start({
       agent: config.allowed
         ? createStageAgent(config, config.startStage, controls)
         : voice.Agent.create({ instructions: config.generalPrompt }),
       room: ctx.room,
+      // Kept only when there is somewhere to put it. Unset, this follows the project's own setting.
+      record: process.env.RECORDING_S3_BUCKET ? true : undefined,
       inputOptions: {
         // Works on phone audio as well as a browser's microphone.
         noiseCancellation: audioEnhancement({ model: EnhancerModel.QuailVfS }),
@@ -113,6 +125,56 @@ async function configForCall(metadata: string | undefined, dialed: string | unde
 
   const fallback = Number(process.env.DEFAULT_ORG_ID);
   return Number.isInteger(fallback) && fallback > 0 ? fetchAgentConfig(fallback) : null;
+}
+
+/**
+ * Reports the call to the Frontly API once it is over: when it ended, what was said, a summary, and
+ * the recording if there is somewhere to keep it. The caller is measured from when they joined to when
+ * they left, not to when this runs, which can be seconds later.
+ */
+function reportWhenOver(ctx: JobContext, session: voice.AgentSession, config: AgentConfig, call: CallInfo,
+  controls: CallControls, callerIdentity: string, startedAtMs: number) {
+  let endedAtMs = 0;
+  const callOver = () => { endedAtMs ||= Date.now(); };
+  ctx.room.on(RoomEvent.ParticipantDisconnected, (participant) => {
+    if (participant.identity === callerIdentity) callOver();
+  });
+  ctx.room.on(RoomEvent.Disconnected, callOver);
+
+  // The history is complete, and the recording written, only once the session has closed.
+  const closed = new Promise<void>((resolve) => session.once(voice.AgentSessionEventTypes.Close, () => resolve()));
+
+  ctx.addShutdownCallback(async () => {
+    callOver();
+    await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, 5_000))]);
+
+    const transcript = transcriptOf(session.history.items);
+    const [summary, recordingUrl] = await Promise.all([
+      summarizeCall(transcript, config.models.llm as LlmModel).catch((error) => {
+        console.warn(`[${call.callId}] no summary: ${error}`);
+        return undefined;
+      }),
+      uploadRecording(ctx.sessionDirectory, call).catch((error) => {
+        console.warn(`[${call.callId}] recording not kept: ${error}`);
+        return undefined;
+      }),
+    ]);
+
+    await reportCall(call.orgId, {
+      callId: call.callId,
+      fromNumber: call.fromNumber,
+      // A phone call always knows the number it dialled.
+      webCall: !call.toNumber,
+      startedAtMs,
+      endedAtMs,
+      transferred: controls.transferred,
+      transcript,
+      summary,
+      recordingUrl,
+    }).catch((error) => console.error(`[${call.callId}] could not report the call`, error));
+    console.info(`[${call.callId}] reported: ${Math.round((endedAtMs - startedAtMs) / 1000)} s` +
+      (summary ? ', with summary' : '') + (recordingUrl ? ', with recording' : ''));
+  });
 }
 
 /** Words that close a call, in what the agent last said. */
@@ -167,8 +229,9 @@ function callControls(ctx: JobContext, session: voice.AgentSession, call: CallIn
     ctx.deleteRoom().catch((error) => console.error('Could not hang up', error));
   };
 
-  return {
+  const controls: CallControls = {
     call,
+    transferred: false,
 
     endCall() {
       if (ending) return;
@@ -193,17 +256,26 @@ function callControls(ctx: JobContext, session: voice.AgentSession, call: CallIn
         process.env.LIVEKIT_API_KEY,
         process.env.LIVEKIT_API_SECRET,
       );
-      await sip.transferSipParticipant(ctx.room.name!, phoneCaller.identity, `tel:${to}`);
-      return 'The caller has been transferred.';
+      try {
+        await sip.transferSipParticipant(ctx.room.name!, phoneCaller.identity, `tel:${to}`);
+        controls.transferred = true;
+        return 'The caller has been transferred.';
+      } catch (error) {
+        // LiveKit's own phone numbers cannot forward a call yet, and a carrier can refuse one. The
+        // caller is still on the line, so the model is told plainly and carries on with them.
+        console.error(`[${call.callId}] transfer to ${to} failed`, error);
+        return 'The transfer did not go through. Apologise, and offer to take a message so a colleague can call them back.';
+      }
     },
   };
+  return controls;
 }
 
 cli.runApp(
   new ServerOptions({
     agent: fileURLToPath(import.meta.url),
-    // Explicit dispatch: the agent joins only the rooms it is sent to, by a test-session token now
-    // and by the phone numbers' dispatch rule later.
+    // Explicit dispatch: the agent joins only the rooms it is sent to, by a test-session token or by
+    // the phone numbers' dispatch rule.
     agentName: process.env.AGENT_NAME || 'frontly-receptionist',
   }),
 );

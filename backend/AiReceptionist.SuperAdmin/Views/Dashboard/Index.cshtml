@@ -11,7 +11,7 @@
         <p>Every organization on the platform: revenue, call volume, AI agent status and subscription standing.</p>
     </div>
     <div class="actions">
-        <a class="btn outline" asp-controller="Retell" asp-action="Index">Retell AI</a>
+        <a class="btn outline" asp-controller="LiveKit" asp-action="Index">LiveKit</a>
         <a class="btn" asp-controller="Organizations" asp-action="Index">All organizations</a>
     </div>
 </div>
@@ -49,11 +49,11 @@
     </div>
 </div>
 
-@if (!s.RetellApiKeyConfigured)
+@if (!s.LiveKitConfigured)
 {
     <div class="banner problem">
-        No Retell API key is configured, so no organization can be connected to an AI agent.
-        <a asp-controller="Retell" asp-action="Index">Set it up</a>.
+        LiveKit is not connected, so no organization can be connected to an AI agent.
+        <a asp-controller="LiveKit" asp-action="Index">Set it up</a>.
     </div>
 }
 
