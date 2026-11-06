@@ -740,6 +740,8 @@ SELECT ..., @Chosen, ... WHERE @Chosen IS NOT NULL;</pre>
     <tr><td>Booking outside hours</td><td>Rejected with the actual window in the message</td></tr>
     <tr><td>Closed day</td><td>"The business is closed on Sundays. Offer another day."</td></tr>
     <tr><td>Multiple matching appointments</td><td>Model is told to ask which one, with the list</td></tr>
+    <tr><td>One number on two organizations</td><td>Checked on save, then <code>UX_AgentConfig_PhoneNumber</code></td></tr>
+    <tr><td>Phone call with no dialled number</td><td>Told the number is not in service; never answered as a default organization</td></tr>
     <tr><td>Report and webhook for one call</td><td><code>ExternalCallId</code> existence check, then the unique index</td></tr>
     <tr><td>LIKE wildcards in caller speech</td><td><code>SqlUtil.EscapeLike</code></td></tr>
     <tr><td>Concurrent sync</td><td>Per-org semaphore</td></tr>

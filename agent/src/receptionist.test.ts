@@ -18,7 +18,6 @@ const config: AgentConfig = {
   timezone: 'America/New_York',
   localTime: 'Friday 30 October 2026 at 09:00 (America/New_York)',
   allowed: true,
-  refusalInstructions: null,
   greeting: 'Thanks for calling Test Clinic.',
   language: 'en-US',
   models: { stt: 'deepgram/nova-3', llm: 'google/gemini-3-flash', tts: 'deepgram/aura-2', voice: 'athena' },

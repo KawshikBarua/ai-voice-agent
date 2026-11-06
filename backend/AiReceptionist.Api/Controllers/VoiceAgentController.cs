@@ -86,8 +86,6 @@ public class VoiceAgentController : ControllerBase
             timezone = org.Timezone,
             localTime = $"{TenantTime.Describe(TenantTime.NowLocal(tz))} ({org.Timezone})",
             allowed = entitlement.IsAllowed,
-            // Worded for the model, not read out: it apologises in its own words and ends the call.
-            refusalInstructions = entitlement.IsAllowed ? null : CallEntitlement.SpokenRefusal,
             greeting = string.IsNullOrWhiteSpace(agent.Greeting) ? GreetingBuilder.For(org.Name) : agent.Greeting,
             language = string.IsNullOrWhiteSpace(agent.Language) ? "en-US" : agent.Language,
             models = new

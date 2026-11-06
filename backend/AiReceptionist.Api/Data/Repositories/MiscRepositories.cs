@@ -275,6 +275,10 @@ public interface ISettingsRepository
     Task UpdateOrganizationAsync(Organization org);
     Task<AgentConfig?> GetAgentConfigAsync(int orgId);
     Task<int?> FindOrganizationByPhoneNumberAsync(string phoneNumber, int excludeOrgId);
+
+    /// <summary>Takes this number off any hidden organization still holding it. Nobody can reach a
+    /// hidden organization, so its number is free, but the unique index cannot see that.</summary>
+    Task ReleasePhoneNumberFromHiddenOrganizationsAsync(string phoneNumber);
     Task UpsertAgentConfigAsync(AgentConfig config);
     Task<IEnumerable<int>> GetConnectedOrganizationIdsAsync();
 }
@@ -358,6 +362,16 @@ public class SettingsRepository : ISettingsRepository
               AND ac.OrganizationId <> @excludeOrgId
               AND o.IsDeleted = 0",
             new { phoneNumber, excludeOrgId });
+    }
+
+    public async Task ReleasePhoneNumberFromHiddenOrganizationsAsync(string phoneNumber)
+    {
+        using var conn = _db.Create();
+        await conn.ExecuteAsync(@"
+            UPDATE ac SET PhoneNumber = NULL
+            FROM AgentConfig ac
+            JOIN Organizations o ON o.Id = ac.OrganizationId
+            WHERE ac.PhoneNumber = @phoneNumber AND o.IsDeleted = 1", new { phoneNumber });
     }
 
     public async Task UpsertAgentConfigAsync(AgentConfig c)

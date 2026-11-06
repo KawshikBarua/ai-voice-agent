@@ -27,6 +27,15 @@ public static class DbInitializer
         foreach (var statement in LiveKitMigrationStatements)
             db.Execute(statement);
 
+        // Not fatal, because the API has to start for an operator to fix it. Neither organization can
+        // be picked for them, and until one gives the number up its calls can reach either.
+        if (db.ExecuteScalar<int>("SELECT COUNT(*) FROM sys.indexes WHERE name = 'UX_AgentConfig_PhoneNumber'") == 0)
+            logger.LogError(
+                "Two organizations have the same phone number, so calls to it could reach either: {Numbers}. " +
+                "Change one in the super admin console and restart the API.",
+                string.Join(", ", db.Query<string>(
+                    "SELECT PhoneNumber FROM AgentConfig WHERE PhoneNumber IS NOT NULL GROUP BY PhoneNumber HAVING COUNT(*) > 1")));
+
         // Billing: subscriptions, tiers, Stripe linkage, closed usage periods and mirrored
         // invoices. Nominally the super admin console's territory, but this API serves the Stripe
         // webhook and the tenant billing page, so it cannot wait for the console to have started.
@@ -309,6 +318,27 @@ public static class DbInitializer
             IF COL_LENGTH('AgentConfig','RetellAgentId') IS NOT NULL
                 EXEC('UPDATE AgentConfig SET AgentId = CONCAT(''frontly-org-'', OrganizationId) WHERE RetellAgentId IS NOT NULL');
         END
+        """,
+
+        // The number dialled is what says whose call it is, so one number can only ever be one
+        // organization's. The save checks first, but that is a read, and two saves at the same moment can
+        // both pass it. A hidden organization's number is nobody's, so it gives way. Live duplicates stop
+        // this index being built, which is reported at startup.
+        """
+        UPDATE ac SET PhoneNumber = NULL
+        FROM AgentConfig ac
+        JOIN Organizations o ON o.Id = ac.OrganizationId
+        WHERE o.IsDeleted = 1 AND ac.PhoneNumber IS NOT NULL
+          AND EXISTS (SELECT 1 FROM AgentConfig other
+                      WHERE other.PhoneNumber = ac.PhoneNumber AND other.OrganizationId <> ac.OrganizationId);
+        """,
+        """
+        IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'UX_AgentConfig_PhoneNumber')
+           AND NOT EXISTS (SELECT 1 FROM AgentConfig WHERE PhoneNumber IS NOT NULL
+                           GROUP BY PhoneNumber HAVING COUNT(*) > 1)
+        CREATE UNIQUE INDEX UX_AgentConfig_PhoneNumber
+        ON AgentConfig (PhoneNumber)
+        WHERE PhoneNumber IS NOT NULL;
         """,
 
         // Each tenant keeps the closest match to the voice their callers know.

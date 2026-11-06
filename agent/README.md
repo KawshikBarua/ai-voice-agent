@@ -86,7 +86,10 @@ The worker has to run all the time, on a host that can run Node 24: a call rings
 `npm start` runs it in production mode, where it stops taking new calls once the machine is over 70% CPU.
 A `Dockerfile` is included for hosts that take one, LiveKit Cloud's agent hosting among them; give it the
 variables from `.env.example` in that host's own settings, with `FRONTLY_API_BASE_URL` set to the API's
-public address.
+public address and `DEFAULT_ORG_ID` left empty.
+
+LiveKit suggests 4 cores and 8 GB per worker for 10–25 calls at once. Give the worker the machine to itself:
+on a desktop that was busy with other work, calls were left with no agent at as few as three at once.
 
 ## Not yet
 

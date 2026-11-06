@@ -402,6 +402,12 @@ CREATE TABLE AuditLogs (
 );
 GO
 
+-- The number dialled is what says whose call it is, so one number can only be one organization's.
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'UX_AgentConfig_PhoneNumber')
+CREATE UNIQUE INDEX UX_AgentConfig_PhoneNumber
+ON AgentConfig (PhoneNumber)
+WHERE PhoneNumber IS NOT NULL;
+
 -- Single platform-wide LiveKit connection (one project for every tenant).
 -- Managed centrally by SuperAdmin; empty fields fall back to appsettings (LiveKit:*).
 IF OBJECT_ID('LiveKitConnection') IS NULL

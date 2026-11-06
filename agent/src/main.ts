@@ -7,9 +7,10 @@ import { EnhancerModel, audioEnhancement } from '@livekit/plugins-ai-coustics';
 import { ParticipantKind, RoomEvent } from '@livekit/rtc-node';
 import dotenv from 'dotenv';
 import { SipClient } from 'livekit-server-sdk';
+import { availableParallelism } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { summarizeCall, transcriptOf, uploadRecording } from './call-report.ts';
-import { type AgentConfig, type CallInfo, fetchAgentConfig, fetchAgentConfigByNumber, reportCall } from './frontly.ts';
+import { type AgentConfig, type CallInfo, configForCall, reportCall } from './frontly.ts';
 import { type CallControls, createStageAgent } from './receptionist.ts';
 
 dotenv.config({ path: '.env.local', quiet: true });
@@ -48,9 +49,13 @@ export default defineAgent({
     if (sipAttributes.length)
       console.info(`[${call.callId}] ${sipAttributes.map(([name, value]) => `${name}=${value}`).join(' ')}`);
 
-    const config = await configForCall(ctx.job.metadata, call.toNumber);
+    const config = await configForCall({
+      metadata: ctx.job.metadata,
+      dialed: call.toNumber,
+      isPhoneCall: caller.kind === ParticipantKind.SIP,
+    });
     if (!config) {
-      console.warn(`[${call.callId}] no organization answers ${call.toNumber ?? 'this room'}; ending the call`);
+      console.warn(`[${call.callId}] no organization answers ${call.toNumber ?? 'this call, which has no dialled number'}; ending the call`);
       const session = createSession(FALLBACK_MODELS, 'en');
       await session.start({ agent: voice.Agent.create({ instructions: 'Say only what you are given to say.' }), room: ctx.room });
       await session.say('Sorry, this number is not in service. Goodbye.', { allowInterruptions: false }).waitForPlayout();
@@ -58,6 +63,22 @@ export default defineAgent({
       return;
     }
     call.orgId = config.organizationId;
+
+    if (!config.allowed) {
+      // The account may not take calls (the API logs why). Said word for word: asked to apologise in
+      // its own words on top of the tenant's prompt, the model greeted the caller as usual and the call
+      // then ended with no explanation. A refused call is not reported, so nobody is promised a call back.
+      console.warn(`[${call.callId}] ${config.organizationName} (org ${call.orgId}) may not take calls; ending the call`);
+      const session = createSession(config.models, config.language.split('-')[0]!.toLowerCase());
+      await session.start({ agent: voice.Agent.create({ instructions: 'Say only what you are given to say.' }), room: ctx.room });
+      await session
+        .say(`Thanks for calling ${config.organizationName}. Sorry, we can't take your call right now. ` +
+          'Please try again later. Goodbye.', { allowInterruptions: false })
+        .waitForPlayout();
+      await ctx.deleteRoom();
+      return;
+    }
+
     console.info(`[${call.callId}] answering for ${config.organizationName} (org ${call.orgId})` +
       (call.toNumber ? `, dialled ${call.toNumber}` : ''));
 
@@ -78,13 +99,10 @@ export default defineAgent({
     const controls = callControls(ctx, session, call);
     hangUpOnSilence(session, controls);
 
-    // A refused call is not one the tenant used, so only an answered one is reported.
-    if (config.allowed) reportWhenOver(ctx, session, config, call, controls, caller.identity, startedAtMs);
+    reportWhenOver(ctx, session, config, call, controls, caller.identity, startedAtMs);
 
     await session.start({
-      agent: config.allowed
-        ? createStageAgent(config, config.startStage, controls)
-        : voice.Agent.create({ instructions: config.generalPrompt }),
+      agent: createStageAgent(config, config.startStage, controls),
       room: ctx.room,
       // Kept only when there is somewhere to put it. Unset, this follows the project's own setting.
       record: process.env.RECORDING_S3_BUCKET ? true : undefined,
@@ -94,38 +112,10 @@ export default defineAgent({
       },
     });
 
-    if (!config.allowed) {
-      // The account may not take calls. The model apologises in its own words, then the call ends.
-      await session
-        .generateReply({ instructions: config.refusalInstructions ?? undefined, allowInterruptions: false })
-        .waitForPlayout();
-      await ctx.deleteRoom();
-      return;
-    }
-
     // Word for word, exactly as the tenant wrote it — never paraphrased by the model.
     session.say(config.greeting);
   },
 });
-
-/**
- * The tenant this call is for, and its config: named by the room's dispatch metadata
- * ({"orgId": n}) on a browser test call, found by the dialled number on a phone call, or
- * DEFAULT_ORG_ID for a room opened by hand while developing. Null when nobody answers the number.
- */
-async function configForCall(metadata: string | undefined, dialed: string | undefined): Promise<AgentConfig | null> {
-  let orgId = 0;
-  try {
-    orgId = Number(JSON.parse(metadata || '{}').orgId) || 0;
-  } catch {
-    // Not JSON: not a test call.
-  }
-  if (Number.isInteger(orgId) && orgId > 0) return fetchAgentConfig(orgId);
-  if (dialed) return fetchAgentConfigByNumber(dialed);
-
-  const fallback = Number(process.env.DEFAULT_ORG_ID);
-  return Number.isInteger(fallback) && fallback > 0 ? fetchAgentConfig(fallback) : null;
-}
 
 /**
  * Reports the call to the Frontly API once it is over: when it ended, what was said, a summary, and
@@ -277,5 +267,10 @@ cli.runApp(
     // Explicit dispatch: the agent joins only the rooms it is sent to, by a test-session token or by
     // the phone numbers' dispatch rule.
     agentName: process.env.AGENT_NAME || 'frontly-receptionist',
+    // Every call runs in a process of its own, started ahead of time so a call is picked up at once.
+    // LiveKit's default of 10 seconds to start one is too tight on a busy machine: past it the process
+    // is thrown away and another started, which keeps the machine busy and leaves calls with no agent.
+    initializeProcessTimeout: 60_000,
+    numIdleProcesses: Number(process.env.AGENT_IDLE_PROCESSES) || Math.max(1, Math.floor(availableParallelism() / 2)),
   }),
 );

@@ -303,10 +303,22 @@ public class PlatformController : ControllerBase
                 return BadRequest(ApiResponse<object>.Fail(
                     "That phone number is already assigned to another organization."));
 
+            await _settings.ReleasePhoneNumberFromHiddenOrganizationsAsync(e164);
             agent.PhoneNumber = e164;
         }
 
-        await _settings.UpsertAgentConfigAsync(agent);
+        try
+        {
+            await _settings.UpsertAgentConfigAsync(agent);
+        }
+        catch (Microsoft.Data.SqlClient.SqlException ex) when (ex.Number is 2601 or 2627)
+        {
+            // UX_AgentConfig_PhoneNumber: the check above is a read, so two saves at the same moment
+            // can both pass it. The index decides, and this one lost.
+            return BadRequest(ApiResponse<object>.Fail(
+                "That phone number is already assigned to another organization."));
+        }
+
         await _audit.LogAsync(orgId, null, "AgentNumbersChanged",
             $"Transfer={agent.TransferNumber ?? "none"}, Phone={agent.PhoneNumber ?? "none"} (platform console)");
 

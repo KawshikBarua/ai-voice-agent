@@ -36,8 +36,6 @@ export interface AgentConfig {
   localTime: string;
   /** False when the account may not take calls (unpaid, suspended, stopped). */
   allowed: boolean;
-  /** When not allowed: what the model should do instead, worded for it rather than the caller. */
-  refusalInstructions: string | null;
   /** Said word for word as the call opens. */
   greeting: string;
   language: string;
@@ -90,6 +88,34 @@ export async function fetchAgentConfigByNumber(dialed: string): Promise<AgentCon
   if (!response.ok)
     throw new Error(`The Frontly API refused the call config for ${dialed}: ${response.status} ${await response.text()}`);
   return (await response.json()) as AgentConfig;
+}
+
+/**
+ * The tenant this call is for, and its config. Null when nobody answers it.
+ *
+ * On a phone call the number dialled is the only thing that says whose call it is, so a call without
+ * one is answered by nobody. It must never fall through to DEFAULT_ORG_ID, which would put one tenant's
+ * agent on another tenant's caller. A browser test call names its tenant in the room's dispatch metadata
+ * ({"orgId": n}), and DEFAULT_ORG_ID is for a room opened by hand while developing.
+ */
+export async function configForCall(call: {
+  metadata?: string;
+  dialed?: string;
+  isPhoneCall: boolean;
+}): Promise<AgentConfig | null> {
+  if (call.dialed) return fetchAgentConfigByNumber(call.dialed);
+  if (call.isPhoneCall) return null;
+
+  let orgId = 0;
+  try {
+    orgId = Number(JSON.parse(call.metadata || '{}').orgId) || 0;
+  } catch {
+    // Not JSON: not a test call.
+  }
+  if (Number.isInteger(orgId) && orgId > 0) return fetchAgentConfig(orgId);
+
+  const fallback = Number(process.env.DEFAULT_ORG_ID);
+  return Number.isInteger(fallback) && fallback > 0 ? fetchAgentConfig(fallback) : null;
 }
 
 /**
