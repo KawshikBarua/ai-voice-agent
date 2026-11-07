@@ -80,6 +80,22 @@ Recordings are kept when `RECORDING_S3_*` and `RECORDING_PUBLIC_URL` are set in 
 `.env.example`); the Calls screen plays them from that address. Without them a call still gets its
 transcript and summary. Check what your callers must be told before turning recording on.
 
+## Keeping it running on this PC
+
+The worker is only listed under the agent's name in LiveKit while it is connected: when the PC restarts
+it is gone, and a phone call rings into silence until it is started again. To have it start by itself
+whenever you log in to Windows, run once:
+
+```powershell
+.\scripts\autostart.ps1
+```
+
+That registers the scheduled task "Frontly voice agent" (no administrator rights needed), which runs
+`scripts/run-worker.ts` with no window. It starts the worker in dev mode, starts it again if it ever exits,
+and writes its output to `logs/worker.log`. While it runs there is no need for `npm run dev`.
+`.\scripts\autostart.ps1 -Stop` stops it until the next log-in, `-Start` starts it again, and `-Remove`
+deletes the task. Calls are only answered while you are logged in, the PC is awake, and the API is running.
+
 ## Running it for real
 
 The worker has to run all the time, on a host that can run Node 24: a call rings nobody while it is down.
