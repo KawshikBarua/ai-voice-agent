@@ -81,20 +81,25 @@ export function useAlertStream() {
 
       if (message.type !== 'frontly-alert') return
 
-      // A push can beat the first poll, in which case there is no baseline yet. Starting one here
-      // rather than skipping the toast: this alert arrived while the tab was open, so it is new
-      // by definition.
+      // A push can beat the first poll, in which case there is no baseline yet.
       seen.current ??= new Set()
-      if (show([message.alert ?? {}])) {
-        invalidate()
-        // Unlike the poll, a push carries only the one alert — the queue still has to be re-read.
-        queryClient.invalidateQueries({ queryKey: ['alerts'] })
-      }
+
+      // The service worker has already shown this as a system notification before passing it on,
+      // so a toast as well would be the same booking announced twice on one screen. It is marked
+      // seen instead — which also stops the poll toasting it 20 seconds later — and the page is
+      // refreshed so the booking and the attention queue appear at once. Devices without push
+      // still get the toast, from the poll.
+      const alert = message.alert ?? {}
+      if (alert.id != null && seen.current.has(alert.id)) return
+      if (alert.id != null) seen.current.add(alert.id)
+      invalidate()
+      // Unlike the poll, a push carries only the one alert — the queue still has to be re-read.
+      queryClient.invalidateQueries({ queryKey: ['alerts'] })
     }
 
     navigator.serviceWorker.addEventListener('message', onMessage)
     return () => navigator.serviceWorker.removeEventListener('message', onMessage)
-  }, [navigate, show, invalidate, queryClient])
+  }, [navigate, invalidate, queryClient])
 
   /* ---- the polling path ---- */
   const { data: pending } = useQuery({
@@ -121,7 +126,7 @@ export function useAlertStream() {
 /** Corner toasts for the stream above. Routine ones fade; urgent ones wait to be dismissed. */
 export function Toasts({ toasts, dismiss }) {
   return (
-    <div className="pointer-events-none fixed bottom-4 right-4 z-50 flex w-[min(22rem,calc(100vw-2rem))] flex-col gap-2">
+    <div className="pointer-events-none fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom))] right-4 z-50 flex w-[min(22rem,calc(100vw-2rem))] flex-col gap-2 lg:bottom-4">
       <AnimatePresence initial={false}>
         {toasts.map((toast) => (
           <Toast key={toast.key} toast={toast} onDismiss={() => dismiss(toast.key)} />
@@ -260,15 +265,18 @@ export function AttentionCard() {
 
       <div className="space-y-2">
         {alerts.map((alert) => (
+          /* The words get a row of their own below sm. Sharing one line with the chip, the time
+             and the button cut an emergency down to "Emer…" on a phone, which is the screen
+             an owner reads it on. From sm up there is room for all of it on one line. */
           <div key={alert.id}
-            className="flex flex-wrap items-center gap-3 rounded-2xl bg-card/80 px-4 py-3">
-            <div className="min-w-0 flex-1">
-              <p className="truncate text-sm font-bold">{alert.title}</p>
-              <p className="truncate text-xs text-ink-soft">{alert.body}</p>
+            className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-2xl bg-card/80 px-4 py-3">
+            <div className="min-w-0 basis-full sm:flex-1 sm:basis-0">
+              <p className="text-sm font-bold sm:truncate">{alert.title}</p>
+              <p className="text-xs text-ink-soft sm:truncate">{alert.body}</p>
             </div>
             {alert.severity === 'Urgent' && <Chip tone="red">Urgent</Chip>}
             <span className="text-xs text-muted">{sinceLabel(alert.createdAt)}</span>
-            <PillButton variant="light" className="!px-3 !py-1.5 !text-xs"
+            <PillButton variant="light" className="ml-auto !px-3 !py-2 !text-xs sm:ml-0 sm:!py-1.5"
               disabled={acknowledge.isPending}
               onClick={() => acknowledge.mutate(alert.id)}>
               Mark seen

@@ -2,7 +2,7 @@ using AiReceptionist.Api.Common;
 using AiReceptionist.Api.Domain;
 using AiReceptionist.Api.Services;
 using Dapper;
-using Microsoft.Data.SqlClient;
+using Npgsql;
 
 namespace AiReceptionist.Api.Data;
 
@@ -62,10 +62,13 @@ public static class TenantSeeder
     /// to a real stranger.</summary>
     private const string PlaceholderTransfer = "+1 555 010 0199";
 
+    private static string NewPassword() =>
+        Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(15)) + "a1!";
+
     public static async Task<int> RunAsync(IServiceProvider services, IConfiguration config, ILogger logger)
     {
         var geocoding = services.GetRequiredService<IGeocodingService>();
-        await using var db = new SqlConnection(config.GetConnectionString("AiDB"));
+        await using var db = new NpgsqlConnection(config.GetConnectionString("AiDB"));
 
         var created = new List<(TenantBlueprint Tenant, int OrgId)>();
         var existing = new List<TenantBlueprint>();
@@ -74,7 +77,7 @@ public static class TenantSeeder
         {
             var email = tenant.AdminEmail.Trim().ToLowerInvariant();
             var userId = await db.ExecuteScalarAsync<int?>(
-                "SELECT TOP 1 Id FROM Users WHERE Email=@email AND IsDeleted=0", new { email });
+                "SELECT Id FROM Users WHERE lower(Email) = @email AND IsDeleted = false LIMIT 1", new { email });
 
             if (userId is not null)
             {
@@ -87,24 +90,29 @@ public static class TenantSeeder
                 continue;
             }
 
-            var newOrgId = await CreateTenantAsync(db, geocoding, tenant, email, logger);
-            created.Add((tenant, newOrgId));
+            // A configured password wins; otherwise each account gets its own random one, shown
+            // once below and stored only as a hash.
+            var account = config["Seed:TenantPassword"] is { Length: >= 8 } configured
+                ? tenant with { Password = configured }
+                : tenant;
+            var newOrgId = await CreateTenantAsync(db, geocoding, account, email, logger);
+            created.Add((account, newOrgId));
         }
 
         Report(created, existing);
         return created.Count;
     }
 
-    private static async Task<int> CreateTenantAsync(SqlConnection db, IGeocodingService geocoding,
+    private static async Task<int> CreateTenantAsync(NpgsqlConnection db, IGeocodingService geocoding,
         TenantBlueprint t, string email, ILogger logger)
     {
         var orgId = await db.ExecuteScalarAsync<int>(@"
             INSERT INTO Organizations
                 (Name, Industry, Address, Phone, Email, Currency, Timezone, BusinessHoursJson,
                  MaxConcurrentAppointments, ProductsEnabled, OnboardingCompleted)
-            OUTPUT INSERTED.Id
             VALUES (@BusinessName, @Industry, @Address, @Phone, @email, @Currency, @Timezone,
-                    @BusinessHoursJson, @MaxConcurrent, 0, 1);",
+                    @BusinessHoursJson, @MaxConcurrent, false, true)
+            RETURNING Id;",
             new
             {
                 t.BusinessName, t.Industry, t.Address, t.Phone, email, t.Currency, t.Timezone,
@@ -113,7 +121,7 @@ public static class TenantSeeder
 
         await db.ExecuteAsync(@"
             INSERT INTO Users (OrganizationId, FullName, Email, PasswordHash, Role, EmailVerified)
-            VALUES (@orgId, @AdminName, @email, @hash, @role, 1);",
+            VALUES (@orgId, @AdminName, @email, @hash, @role, true);",
             new
             {
                 orgId, t.AdminName, email, role = Roles.OrgAdmin,
@@ -137,7 +145,7 @@ public static class TenantSeeder
         await db.ExecuteAsync(@"
             INSERT INTO AgentConfig (OrganizationId, Voice, Language, Greeting, TransferNumber,
                                      Enabled, EnabledToolsJson)
-            VALUES (@orgId, 'aura-athena', 'en-US', @Greeting, @transfer, 1, @tools);",
+            VALUES (@orgId, 'aura-athena', 'en-US', @Greeting, @transfer, true, @tools);",
             new
             {
                 orgId, t.Greeting,
@@ -163,7 +171,7 @@ public static class TenantSeeder
     /// being unreachable is not a failure worth aborting a seed for: the city is skipped with a
     /// warning and the next run picks it up, since a city already stored is never resolved twice.
     /// </summary>
-    private static async Task SeedCoverageAsync(SqlConnection db, IGeocodingService geocoding,
+    private static async Task SeedCoverageAsync(NpgsqlConnection db, IGeocodingService geocoding,
         int orgId, TenantBlueprint t, ILogger logger)
     {
         if (t.CoverageCities is null or { Count: 0 }) return;
@@ -175,7 +183,7 @@ public static class TenantSeeder
         {
             var already = await db.ExecuteScalarAsync<int>(@"
                 SELECT COUNT(*) FROM BusinessLocations
-                WHERE OrganizationId=@orgId AND City=@city AND IsDeleted=0", new { orgId, city });
+                WHERE OrganizationId=@orgId AND City=@city AND IsDeleted = false", new { orgId, city });
             if (already > 0) continue;
 
             var matches = await geocoding.SearchCitiesAsync(t.CoverageCountryCode, city);
@@ -194,7 +202,7 @@ public static class TenantSeeder
                     (OrganizationId, Name, CountryCode, CountryName, City, Latitude, Longitude,
                      CoverageRadiusMiles, CoversEntireCity, IsActive,
                      BoundsSouth, BoundsNorth, BoundsWest, BoundsEast)
-                VALUES (@orgId, @name, @code, @countryName, @city, @lat, @lon, 25, 1, 1,
+                VALUES (@orgId, @name, @code, @countryName, @city, @lat, @lon, 25, true, true,
                         @south, @north, @west, @east);",
                 new
                 {
@@ -214,29 +222,37 @@ public static class TenantSeeder
     /// The cheapest tier the operator has actually published is used. Only when there are none is
     /// one created, and then it carries no Stripe price: nothing seeded here should be collectable for.
     /// </summary>
-    private static async Task SubscribeAsync(SqlConnection db, int orgId) =>
+    private static async Task SubscribeAsync(NpgsqlConnection db, int orgId) =>
         await db.ExecuteAsync(@"
-            DECLARE @planId INT = (SELECT TOP 1 Id FROM PricingPlans
-                                   WHERE IsActive=1 AND IsDeleted=0 ORDER BY Amount, SortOrder, Id);
-
-            IF @planId IS NULL
-            BEGIN
+            WITH published AS (
+                SELECT Id, Name, BillingCycle, Amount, Currency, IncludedMinutes, OverageRatePerMinute
+                FROM PricingPlans
+                WHERE IsActive AND NOT IsDeleted
+                ORDER BY Amount, SortOrder, Id
+                LIMIT 1
+            ),
+            created AS (
                 INSERT INTO PricingPlans
                     (Name, Description, Currency, Amount, BillingCycle, IncludedMinutes,
                      OverageRatePerMinute, SortOrder, IsActive)
-                VALUES ('Starter', 'Demo tier — 500 AI minutes a month.', 'USD', 49.00, 'Monthly',
-                        500, 0.1200, 1, 1);
-                SET @planId = SCOPE_IDENTITY();
-            END
-
-            IF NOT EXISTS (SELECT 1 FROM OrganizationSubscriptions WHERE OrganizationId = @orgId)
+                SELECT 'Starter', 'Demo tier — 500 AI minutes a month.', 'USD', 49.00, 'Monthly',
+                       500, 0.1200, 1, true
+                WHERE NOT EXISTS (SELECT 1 FROM published)
+                RETURNING Id, Name, BillingCycle, Amount, Currency, IncludedMinutes, OverageRatePerMinute
+            ),
+            plan AS (
+                SELECT * FROM published
+                UNION ALL
+                SELECT * FROM created
+            )
             INSERT INTO OrganizationSubscriptions
                 (OrganizationId, PlanId, PlanName, BillingCycle, Amount, Currency, StartedAt,
                  CurrentPeriodStart, CurrentPeriodEnd, IncludedMinutes, OverageRatePerMinute)
-            SELECT @orgId, @planId, p.Name, p.BillingCycle, p.Amount, p.Currency, GETUTCDATE(),
-                   GETUTCDATE(), DATEADD(month, 1, GETUTCDATE()), p.IncludedMinutes,
+            SELECT @orgId, p.Id, p.Name, p.BillingCycle, p.Amount, p.Currency, (now() AT TIME ZONE 'utc'),
+                   (now() AT TIME ZONE 'utc'), (now() AT TIME ZONE 'utc') + interval '1 month', p.IncludedMinutes,
                    p.OverageRatePerMinute
-            FROM PricingPlans p WHERE p.Id = @planId;",
+            FROM plan p
+            ON CONFLICT (OrganizationId) DO NOTHING;",
             new { orgId });
 
     private static void Report(
@@ -283,7 +299,7 @@ public static class TenantSeeder
         BusinessName: "Silverback Towing",
         Industry: "Towing, Recovery & Transportation",
         AdminEmail: "admin@silverbacktowing.ca",
-        Password: "Silverback#Tow2026",
+        Password: NewPassword(),
         AdminName: "Silverback Towing Administrator",
         // Burnaby, British Columbia: Canadian dollars and Pacific time.
         Currency: "CAD",
@@ -373,7 +389,7 @@ public static class TenantSeeder
         BusinessName: "Johnsons Electric House",
         Industry: "Electrical & Renewable Energy Services",
         AdminEmail: "admin@johnsonselectrichouse.com",
-        Password: "Johnsons#Volt2026",
+        Password: NewPassword(),
         AdminName: "Johnsons Electric House Administrator",
         Currency: "USD",
         Timezone: "America/New_York",
@@ -448,7 +464,7 @@ public static class TenantSeeder
         BusinessName: "Quick Plumb",
         Industry: "Plumbing",
         AdminEmail: "admin@quickplumb.com",
-        Password: "QuickPlumb#Flow2026",
+        Password: NewPassword(),
         AdminName: "Quick Plumb Administrator",
         Currency: "USD",
         Timezone: "America/New_York",

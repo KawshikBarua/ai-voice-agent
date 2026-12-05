@@ -105,7 +105,7 @@ public class UsersController : PlatformControllerBase
         {
             created = await _accounts.CreateAsync(account);
         }
-        catch (Microsoft.Data.SqlClient.SqlException ex) when (ex.Number is 2601 or 2627)
+        catch (Npgsql.PostgresException ex) when (ex.SqlState == Npgsql.PostgresErrorCodes.UniqueViolation)
         {
             // The address was taken between the check above and the insert. The unique index is
             // what actually holds; this turns it into the same sentence the check would have.

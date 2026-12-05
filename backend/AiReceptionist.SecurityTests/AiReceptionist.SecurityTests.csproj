@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Security regression tests. A plain console program with no packages:
+       dotnet run, from this folder, exits non-zero when anything fails. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RollForward>LatestMajor</RollForward>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <ProjectReference Include="..\AiReceptionist.Api\AiReceptionist.Api.csproj" />
+    <Using Include="Microsoft.Extensions.Configuration" />
+    <!-- Linked rather than referencing a second web project. -->
+    <Compile Include="..\AiReceptionist.SuperAdmin\Security\*.cs" LinkBase="Console" />
+  </ItemGroup>
+
+</Project>

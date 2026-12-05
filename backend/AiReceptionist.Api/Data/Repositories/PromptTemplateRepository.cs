@@ -36,7 +36,7 @@ public class PromptTemplateRepository : IPromptTemplateRepository
     {
         using var conn = _db.Create();
         return await conn.QuerySingleOrDefaultAsync<PromptTemplate>(
-            "SELECT TOP 1 * FROM PromptTemplate ORDER BY Id");
+            "SELECT * FROM PromptTemplate ORDER BY Id LIMIT 1");
     }
 
     public async Task<PromptTemplate> GetEffectiveAsync()
@@ -65,7 +65,7 @@ public class PromptTemplateRepository : IPromptTemplateRepository
     public async Task UpsertAsync(PromptTemplate template, int? userId)
     {
         using var conn = _db.Create();
-        var id = await conn.ExecuteScalarAsync<int?>("SELECT TOP 1 Id FROM PromptTemplate ORDER BY Id");
+        var id = await conn.ExecuteScalarAsync<int?>("SELECT Id FROM PromptTemplate ORDER BY Id LIMIT 1");
 
         // Blank and default-identical sections are stored as NULL by the caller, so the row only
         // ever holds genuine overrides.
@@ -87,13 +87,13 @@ public class PromptTemplateRepository : IPromptTemplateRepository
                 INSERT INTO PromptTemplate (Persona, CoreRules, TriageState, SchedulingState, FieldSchedulingState,
                     BookingState, ExistingBookingState, ModifiedAt, ModifiedByUserId)
                 VALUES (@Persona, @CoreRules, @TriageState, @SchedulingState, @FieldSchedulingState,
-                    @BookingState, @ExistingBookingState, GETUTCDATE(), @userId)", p);
+                    @BookingState, @ExistingBookingState, (now() AT TIME ZONE 'utc'), @userId)", p);
         else
             await conn.ExecuteAsync(@"
                 UPDATE PromptTemplate SET Persona=@Persona, CoreRules=@CoreRules, TriageState=@TriageState,
                     SchedulingState=@SchedulingState, FieldSchedulingState=@FieldSchedulingState,
                     BookingState=@BookingState, ExistingBookingState=@ExistingBookingState,
-                    ModifiedAt=GETUTCDATE(), ModifiedByUserId=@userId
+                    ModifiedAt=(now() AT TIME ZONE 'utc'), ModifiedByUserId=@userId
                 WHERE Id=@id", p);
 
         await _cache.RemoveAsync(CacheKeys.PromptTemplate);

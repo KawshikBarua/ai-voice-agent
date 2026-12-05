@@ -26,7 +26,7 @@ public class ServicesController : ControllerBase
     [HttpGet]
     public async Task<IActionResult> List([FromQuery] int page = 1, [FromQuery] int pageSize = 50) =>
         Ok(ApiResponse<PagedResult<Service>>.Ok(
-            await _catalog.ListServicesAsync(_tenant.OrganizationId, page, Math.Clamp(pageSize, 1, 200))));
+            await _catalog.ListServicesAsync(_tenant.OrganizationId, Paging.Page(page), Math.Clamp(pageSize, 1, 200))));
 
     [HttpPost]
     [Authorize(Roles = Roles.Management)]
@@ -76,7 +76,7 @@ public class ProductsController : ControllerBase
     [HttpGet]
     public async Task<IActionResult> List([FromQuery] string? search, [FromQuery] int page = 1, [FromQuery] int pageSize = 50) =>
         Ok(ApiResponse<PagedResult<Product>>.Ok(
-            await _catalog.ListProductsAsync(_tenant.OrganizationId, search, page, Math.Clamp(pageSize, 1, 200))));
+            await _catalog.ListProductsAsync(_tenant.OrganizationId, search, Paging.Page(page), Math.Clamp(pageSize, 1, 200))));
 
     [HttpPost]
     [Authorize(Roles = Roles.Management)]

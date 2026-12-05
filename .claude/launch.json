@@ -61,6 +61,14 @@
       ],
       "cwd": "landing",
       "port": 4173
+    },
+    {
+      "name": "promo-video",
+      "runtimeExecutable": "node",
+      "runtimeArgs": [
+        "marketing/promo-video/server.mjs"
+      ],
+      "port": 5410
     }
   ]
 }

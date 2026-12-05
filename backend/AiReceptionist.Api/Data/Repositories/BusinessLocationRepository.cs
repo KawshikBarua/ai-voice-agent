@@ -25,7 +25,7 @@ public class BusinessLocationRepository : IBusinessLocationRepository
         using var conn = _db.Create();
         return await conn.QueryAsync<BusinessLocation>(
             @"SELECT * FROM BusinessLocations
-              WHERE OrganizationId=@orgId AND IsDeleted=0
+              WHERE OrganizationId=@orgId AND IsDeleted = false
               ORDER BY IsActive DESC, CountryName, City", new { orgId });
     }
 
@@ -33,7 +33,7 @@ public class BusinessLocationRepository : IBusinessLocationRepository
     {
         using var conn = _db.Create();
         var rows = await conn.QueryAsync<BusinessLocation>(
-            "SELECT * FROM BusinessLocations WHERE OrganizationId=@orgId AND IsDeleted=0 AND IsActive=1",
+            "SELECT * FROM BusinessLocations WHERE OrganizationId=@orgId AND IsDeleted = false AND IsActive = true",
             new { orgId });
         return rows.AsList();
     }
@@ -45,10 +45,10 @@ public class BusinessLocationRepository : IBusinessLocationRepository
             INSERT INTO BusinessLocations (OrganizationId, Name, CountryCode, CountryName, City, Region,
                 Latitude, Longitude, CoverageRadiusMiles, CoversEntireCity, IsActive,
                 BoundsSouth, BoundsNorth, BoundsWest, BoundsEast)
-            OUTPUT INSERTED.Id
             VALUES (@OrganizationId, @Name, @CountryCode, @CountryName, @City, @Region,
                 @Latitude, @Longitude, @CoverageRadiusMiles, @CoversEntireCity, @IsActive,
-                @BoundsSouth, @BoundsNorth, @BoundsWest, @BoundsEast)", l);
+                @BoundsSouth, @BoundsNorth, @BoundsWest, @BoundsEast)
+            RETURNING Id", l);
     }
 
     public async Task<bool> UpdateAsync(BusinessLocation l)
@@ -60,8 +60,8 @@ public class BusinessLocationRepository : IBusinessLocationRepository
                 Latitude=@Latitude, Longitude=@Longitude, CoverageRadiusMiles=@CoverageRadiusMiles,
                 CoversEntireCity=@CoversEntireCity, IsActive=@IsActive,
                 BoundsSouth=@BoundsSouth, BoundsNorth=@BoundsNorth, BoundsWest=@BoundsWest, BoundsEast=@BoundsEast,
-                ModifiedAt=GETUTCDATE()
-            WHERE OrganizationId=@OrganizationId AND Id=@Id AND IsDeleted=0", l);
+                ModifiedAt=(now() AT TIME ZONE 'utc')
+            WHERE OrganizationId=@OrganizationId AND Id=@Id AND IsDeleted = false", l);
         return rows > 0;
     }
 
@@ -71,8 +71,8 @@ public class BusinessLocationRepository : IBusinessLocationRepository
     {
         using var conn = _db.Create();
         var rows = await conn.ExecuteAsync(
-            @"UPDATE BusinessLocations SET IsDeleted=1, IsActive=0, ModifiedAt=GETUTCDATE()
-              WHERE OrganizationId=@orgId AND Id=@id AND IsDeleted=0", new { orgId, id });
+            @"UPDATE BusinessLocations SET IsDeleted = true, IsActive = false, ModifiedAt=(now() AT TIME ZONE 'utc')
+              WHERE OrganizationId=@orgId AND Id=@id AND IsDeleted = false", new { orgId, id });
         return rows > 0;
     }
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
-import { configForCall, fetchAgentConfigByNumber } from './frontly.ts';
+import { OUTAGE_MESSAGE, configForCall, fetchAgentConfigByNumber, openingLine } from './frontly.ts';
 
 const realFetch = globalThis.fetch;
 afterEach(() => {
@@ -78,4 +78,69 @@ test('with no default organization, a room opened by hand is answered by nobody'
   const urls = useApi(ok);
   assert.equal(await configForCall({ metadata: 'not json', isPhoneCall: false }), null);
   assert.deepEqual(urls, []);
+});
+
+// ---- When the API cannot be reached: the caller must hear an outage, never "not in service" ----
+
+test('a tunnel whose far end is offline is an outage, not a number nobody has', async () => {
+  const urls = useApi(() => new Response('<html>ERR_NGROK_3200 endpoint is offline</html>', {
+    status: 404,
+    headers: { 'ngrok-error-code': 'ERR_NGROK_3200', 'Content-Type': 'text/html' },
+  }));
+  await assert.rejects(fetchAgentConfigByNumber('+12176991707'), /404 ERR_NGROK_3200/);
+  assert.equal(urls.length, 2, 'a quick failure is tried once more');
+});
+
+test('a 404 that is not the API\'s own JSON is an outage too', async () => {
+  useApi(() => new Response('Not Found', { status: 404 }));
+  await assert.rejects(fetchAgentConfigByNumber('+12176991707'));
+});
+
+test('the API\'s own "nobody has this number" is asked only once', async () => {
+  const urls = useApi(() => new Response('{"error":"No organization answers +15550000000."}', { status: 404 }));
+  assert.equal(await fetchAgentConfigByNumber('+15550000000'), null);
+  assert.equal(urls.length, 1);
+});
+
+test('a dropped connection is retried once, and the call goes ahead', async () => {
+  process.env.FRONTLY_API_BASE_URL = 'http://api.test';
+  process.env.FRONTLY_AGENT_KEY = 'k'.repeat(40);
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls++;
+    if (calls === 1) throw new TypeError('fetch failed');
+    return new Response(JSON.stringify({ organizationId: 3 }), { status: 200 });
+  };
+  const config = await fetchAgentConfigByNumber('+12176991707');
+  assert.equal(config?.organizationId, 3);
+  assert.equal(calls, 2);
+});
+
+test('a server error is retried once, then reported as an outage', async () => {
+  const urls = useApi(() => new Response('boom', { status: 502 }));
+  await assert.rejects(fetchAgentConfigByNumber('+12176991707'), /502/);
+  assert.equal(urls.length, 2);
+});
+
+test('a refused agent key is not retried', async () => {
+  const urls = useApi(() => new Response('{"error":"Invalid agent key."}', { status: 401 }));
+  await assert.rejects(fetchAgentConfigByNumber('+12176991707'), /401/);
+  assert.equal(urls.length, 1);
+});
+
+// ---- The agent always speaks first ----
+
+test('the greeting is said exactly as the tenant wrote it, trimmed', () => {
+  assert.equal(openingLine({ greeting: '  Harbour Plumbing, this is Ava.  ', organizationName: 'Harbour Plumbing' }),
+    'Harbour Plumbing, this is Ava.');
+});
+
+test('a blank greeting still opens the call, with the business name', () => {
+  assert.equal(openingLine({ greeting: '   ', organizationName: 'Harbour Plumbing' }),
+    'Thanks for calling Harbour Plumbing. How can I help?');
+  assert.equal(openingLine({ greeting: '', organizationName: '' }), 'Thanks for calling. How can I help?');
+});
+
+test('the outage message asks the caller to call back', () => {
+  assert.match(OUTAGE_MESSAGE, /try again/);
 });

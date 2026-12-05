@@ -77,11 +77,11 @@ public class UserAccountRepository : IUserAccountRepository
                    o.Name AS OrganizationName, o.IsActive AS OrganizationActive
             FROM Users u
             JOIN Organizations o ON o.Id = u.OrganizationId
-            WHERE u.IsDeleted = 0 AND o.IsDeleted = 0 AND u.Role <> 'SuperAdmin'";
+            WHERE u.IsDeleted = false AND o.IsDeleted = false AND u.Role <> 'SuperAdmin'";
 
         if (orgId is > 0) sql += " AND u.OrganizationId = @orgId";
         if (!string.IsNullOrWhiteSpace(search))
-            sql += " AND (u.FullName LIKE @term OR u.Email LIKE @term OR o.Name LIKE @term)";
+            sql += " AND (u.FullName ILIKE @term OR u.Email ILIKE @term OR o.Name ILIKE @term)";
 
         sql += " ORDER BY u.CreatedAt DESC, u.Id DESC";
 
@@ -94,7 +94,7 @@ public class UserAccountRepository : IUserAccountRepository
     {
         using var conn = _db.Create();
         return await conn.ExecuteScalarAsync<int>(
-            "SELECT COUNT(*) FROM Users WHERE Email = @email AND IsDeleted = 0", new { email }) > 0;
+            "SELECT COUNT(*) FROM Users WHERE lower(Email) = lower(@email) AND IsDeleted = false", new { email }) > 0;
     }
 
     public async Task<IReadOnlyList<OrganizationOption>> ListOrganizationOptionsAsync()
@@ -103,9 +103,9 @@ public class UserAccountRepository : IUserAccountRepository
         var rows = await conn.QueryAsync<OrganizationOption>(@"
             SELECT o.Id, o.Name, o.IsActive,
                    (SELECT COUNT(*) FROM Users u
-                      WHERE u.OrganizationId = o.Id AND u.IsDeleted = 0 AND u.Role <> 'SuperAdmin') AS UserCount
+                      WHERE u.OrganizationId = o.Id AND u.IsDeleted = false AND u.Role <> 'SuperAdmin') AS UserCount
             FROM Organizations o
-            WHERE o.IsDeleted = 0
+            WHERE o.IsDeleted = false
             ORDER BY o.Name");
         return rows.ToList();
     }
@@ -116,9 +116,9 @@ public class UserAccountRepository : IUserAccountRepository
         return await conn.QuerySingleOrDefaultAsync<OrganizationOption>(@"
             SELECT o.Id, o.Name, o.IsActive,
                    (SELECT COUNT(*) FROM Users u
-                      WHERE u.OrganizationId = o.Id AND u.IsDeleted = 0 AND u.Role <> 'SuperAdmin') AS UserCount
+                      WHERE u.OrganizationId = o.Id AND u.IsDeleted = false AND u.Role <> 'SuperAdmin') AS UserCount
             FROM Organizations o
-            WHERE o.Id = @orgId AND o.IsDeleted = 0", new { orgId });
+            WHERE o.Id = @orgId AND o.IsDeleted = false", new { orgId });
     }
 
     public async Task<NewAccountResult> CreateAsync(NewAccount account)
@@ -137,8 +137,8 @@ public class UserAccountRepository : IUserAccountRepository
             // a schema default, and the tenant fills the rest in from its Settings screen.
             orgId = await conn.ExecuteScalarAsync<int>(@"
                 INSERT INTO Organizations (Name, Industry, Phone, Email)
-                OUTPUT INSERTED.Id
-                VALUES (@Name, @Industry, @Phone, @Email)", newOrg, tx);
+                VALUES (@Name, @Industry, @Phone, @Email)
+                RETURNING Id", newOrg, tx);
             orgName = newOrg.Name;
         }
         else
@@ -148,7 +148,7 @@ public class UserAccountRepository : IUserAccountRepository
             // Read inside the transaction: the organization is being vouched for by an id that was
             // chosen on a screen rendered some time ago, and it may have been deleted since.
             orgName = await conn.ExecuteScalarAsync<string?>(
-                "SELECT Name FROM Organizations WHERE Id = @orgId AND IsDeleted = 0",
+                "SELECT Name FROM Organizations WHERE Id = @orgId AND IsDeleted = false",
                 new { orgId }, tx)
                 ?? throw new InvalidOperationException(
                     "That organization no longer exists. Refresh the list and try again.");
@@ -156,8 +156,8 @@ public class UserAccountRepository : IUserAccountRepository
 
         var userId = await conn.ExecuteScalarAsync<int>(@"
             INSERT INTO Users (OrganizationId, FullName, Email, PasswordHash, Role, EmailVerified)
-            OUTPUT INSERTED.Id
-            VALUES (@orgId, @FullName, @Email, @PasswordHash, @Role, 1)",
+            VALUES (@orgId, @FullName, @Email, @PasswordHash, @Role, true)
+            RETURNING Id",
             new { orgId, account.FullName, account.Email, account.PasswordHash, account.Role }, tx);
 
         tx.Commit();

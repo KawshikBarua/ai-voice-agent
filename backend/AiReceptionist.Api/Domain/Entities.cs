@@ -1,16 +1,26 @@
+using System.ComponentModel.DataAnnotations;
+
 namespace AiReceptionist.Api.Domain;
 
 public class Organization
 {
     public int Id { get; set; }
+    [StringLength(200)]
     public string Name { get; set; } = "";
+    [StringLength(100)]
     public string Industry { get; set; } = "";
+    [StringLength(500)]
     public string? Logo { get; set; }
+    [StringLength(500)]
     public string? Address { get; set; }
+    [StringLength(50)]
     public string? Phone { get; set; }
+    [StringLength(256)]
     public string? Email { get; set; }
+    [StringLength(10)]
     public string Currency { get; set; } = "USD";
     public decimal TaxRate { get; set; }
+    [StringLength(100)]
     public string Timezone { get; set; } = "UTC";
 
     /// <summary><see cref="Timezone"/> as an IANA id, for the dashboard. Every time the API returns
@@ -19,6 +29,7 @@ public class Organization
     /// it is never bound from a request.</summary>
     public string TimezoneIana => Common.TenantTime.IanaId(Timezone);
 
+    [StringLength(4000)]
     public string? BusinessHoursJson { get; set; }
     /// <summary>How many appointments may overlap at once (e.g. number of staff/rooms).</summary>
     public int MaxConcurrentAppointments { get; set; } = 1;
@@ -71,7 +82,6 @@ public class User
     public string PasswordHash { get; set; } = "";
     public string Role { get; set; } = Roles.ReadOnly;
     public bool EmailVerified { get; set; }
-    public bool MfaEnabled { get; set; }
     public DateTime CreatedAt { get; set; }
     public bool IsDeleted { get; set; }
 }
@@ -103,6 +113,11 @@ public class RefreshToken
     /// the "Keep me signed in" choice. Carried across every rotation, because a refresh must not
     /// quietly promote a session that was meant to end when the browser closed.</summary>
     public bool Persistent { get; set; }
+    /// <summary>The sign-in this token belongs to. Set at sign-in and carried across every rotation,
+    /// and written into each access token as <see cref="Services.TokenService.SessionClaim"/>, so the
+    /// API can tell on every request whether the session has since been ended. Null only on tokens
+    /// issued before sessions were tracked; the next rotation gives them one.</summary>
+    public Guid? SessionId { get; set; }
     public DateTime CreatedAt { get; set; }
 }
 
@@ -110,10 +125,15 @@ public class Customer
 {
     public int Id { get; set; }
     public int OrganizationId { get; set; }
+    [StringLength(200)]
     public string Name { get; set; } = "";
+    [StringLength(50)]
     public string Phone { get; set; } = "";
+    [StringLength(256)]
     public string? Email { get; set; }
+    [StringLength(500)]
     public string? Address { get; set; }
+    [StringLength(4000)]
     public string? Notes { get; set; }
     public DateTime? FirstVisit { get; set; }
     public DateTime? LastVisit { get; set; }
@@ -126,7 +146,9 @@ public class Service
 {
     public int Id { get; set; }
     public int OrganizationId { get; set; }
+    [StringLength(200)]
     public string Name { get; set; } = "";
+    [StringLength(4000)]
     public string? Description { get; set; }
     public int DurationMinutes { get; set; } = 30;
     public decimal MinPrice { get; set; }
@@ -141,9 +163,13 @@ public class Product
 {
     public int Id { get; set; }
     public int OrganizationId { get; set; }
+    [StringLength(200)]
     public string Name { get; set; } = "";
+    [StringLength(100)]
     public string? Sku { get; set; }
+    [StringLength(4000)]
     public string? Description { get; set; }
+    [StringLength(100)]
     public string? Category { get; set; }
     public decimal Price { get; set; }
     public int Quantity { get; set; }
@@ -180,6 +206,7 @@ public class Appointment
     public decimal Amount { get; set; }
     /// <summary>Where the work happens — required for field-service trades (plumbing,
     /// electrical, HVAC, locksmith, cleaning) whose technician travels to the caller.</summary>
+    [StringLength(500)]
     public string? ServiceAddress { get; set; }
     /// <summary>How <see cref="ServiceAddress"/> fared against the branches' coverage areas
     /// (see <see cref="BusinessLocation"/>): "Covered"; "OutOfArea" for a booking taken outside the
@@ -197,6 +224,7 @@ public class Appointment
 
     /// <summary>Caller-reported urgency captured during the call.</summary>
     public bool IsEmergency { get; set; }
+    [StringLength(4000)]
     public string? Notes { get; set; }
     public DateTime CreatedAt { get; set; }
     public DateTime? ModifiedAt { get; set; }
@@ -277,15 +305,20 @@ public class BusinessLocation
     public int OrganizationId { get; set; }
     /// <summary>What the owner calls this branch — "Manhattan", "North depot". Defaults to the
     /// city when they do not name it.</summary>
+    [StringLength(150)]
     public string Name { get; set; } = "";
     /// <summary>ISO 3166-1 alpha-2, upper case. Narrows the geocoder to the countries the business
     /// actually works in, which makes a lookup both faster and much harder to confuse — there is a
     /// Manchester in England and another in New Hampshire.</summary>
+    [StringLength(2)]
     public string CountryCode { get; set; } = "";
+    [StringLength(100)]
     public string CountryName { get; set; } = "";
+    [StringLength(150)]
     public string City { get; set; } = "";
     /// <summary>State or county, as the city picker showed it. The only thing telling Brooklyn,
     /// Ohio from Brooklyn, New York, so it is part of how the city is resolved and how it is named.</summary>
+    [StringLength(150)]
     public string? Region { get; set; }
     /// <summary>"Brooklyn, Ohio, United States" — how the branch is named everywhere a person or the agent reads it.</summary>
     public string PlaceName => string.Join(", ", new[] { City, Region, CountryName }.Where(p => !string.IsNullOrWhiteSpace(p)));
@@ -330,6 +363,7 @@ public class Holiday
     /// <summary>Local calendar date in the tenant's timezone. Date only — the time
     /// component is always midnight and is never read.</summary>
     public DateTime Date { get; set; }
+    [StringLength(200)]
     public string Name { get; set; } = "";
     public DateTime CreatedAt { get; set; }
     public bool IsDeleted { get; set; }
@@ -348,14 +382,19 @@ public class Employee
 {
     public int Id { get; set; }
     public int OrganizationId { get; set; }
+    [StringLength(200)]
     public string Name { get; set; } = "";
+    [StringLength(150)]
     public string? JobTitle { get; set; }
+    [StringLength(50)]
     public string? Phone { get; set; }
+    [StringLength(256)]
     public string? Email { get; set; }
     /// <summary>This person's own weekly hours, in the same format as
     /// <see cref="Organization.BusinessHoursJson"/>. Null means they simply work the business
     /// hours. Their effective window is always the intersection of the two, so an employee can
     /// never be booked outside the hours the business is open.</summary>
+    [StringLength(4000)]
     public string? WorkingHoursJson { get; set; }
     /// <summary>Off the roster for now — left, or on open-ended leave. An inactive employee is
     /// never counted as available and is never assigned a booking.</summary>
@@ -383,6 +422,7 @@ public class EmployeeTimeOff
     /// <summary>Local calendar date, inclusive — a single day off carries the same value as
     /// <see cref="StartDate"/>.</summary>
     public DateTime EndDate { get; set; }
+    [StringLength(200)]
     public string? Reason { get; set; }
     public DateTime CreatedAt { get; set; }
     public bool IsDeleted { get; set; }
@@ -477,8 +517,11 @@ public class KnowledgeBaseEntry
 {
     public int Id { get; set; }
     public int OrganizationId { get; set; }
+    [StringLength(50)]
     public string Category { get; set; } = "FAQ"; // BusinessInfo | FAQ | Policy | EmergencyRule | Custom
+    [StringLength(300)]
     public string Title { get; set; } = "";
+    [StringLength(20000)]
     public string Content { get; set; } = "";
     public int SortOrder { get; set; }
     public DateTime CreatedAt { get; set; }
@@ -490,9 +533,13 @@ public class AgentConfig
 {
     public int Id { get; set; }
     public int OrganizationId { get; set; }
+    [StringLength(100)]
     public string Voice { get; set; } = AgentVoices.Default.Id;
+    [StringLength(20)]
     public string Language { get; set; } = "en-US";
+    [StringLength(1000)]
     public string Greeting { get; set; } = "";
+    [StringLength(50)]
     public string? TransferNumber { get; set; }
 
     /// <summary>Set when the operator connects this tenant's agent, and cleared when they disconnect
@@ -500,10 +547,12 @@ public class AgentConfig
     public string? AgentId { get; set; }
 
     /// <summary>The number the AI answers for this tenant: how the agent knows whose call it is.</summary>
+    [StringLength(50)]
     public string? PhoneNumber { get; set; }
 
     public DateTime? LastSyncedAt { get; set; }
     public bool Enabled { get; set; } = true;
+    [StringLength(4000)]
     public string EnabledToolsJson { get; set; } = "[]";
     public DateTime? ModifiedAt { get; set; }
 }
@@ -542,6 +591,9 @@ public class LiveKitConnection
     public string? ApiKey { get; set; }
     public string? ApiSecret { get; set; }
     public string? DefaultVoiceId { get; set; }
+    /// <summary>The LiveKit Inference language model every tenant's agent answers with. Chosen in the
+    /// super admin console only (see Shared/AgentLanguageModels.cs); null means LiveKit:Llm.</summary>
+    public string? Llm { get; set; }
     public DateTime? ModifiedAt { get; set; }
     public int? ModifiedByUserId { get; set; }
 

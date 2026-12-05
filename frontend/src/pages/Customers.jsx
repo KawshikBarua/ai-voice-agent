@@ -1,5 +1,4 @@
 import { Fragment, useState } from 'react'
-import { useSearchParams } from 'react-router-dom'
 import { keepPreviousData, useInfiniteQuery, useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { AnimatePresence, MotionConfig, motion } from 'framer-motion'
 import { api, unwrap } from '../api/client'
@@ -7,12 +6,20 @@ import {
   Card, CardTitle, PageHeader, PillButton, Chip, Chevron, Avatar, EmptyState, compactAction,
   tableHead, tableCell, tableScroller,
 } from '../components/ui'
-import { DESKTOP, useDebounced, useLoadMore, useMediaQuery } from '../lib/hooks'
+import ListFilters from '../components/ListFilters'
+import { DESKTOP, WIDE, useLoadMore, useMediaQuery } from '../lib/hooks'
 import { useBusinessTimeZone } from '../lib/businessTime'
+import { useListFilters } from '../lib/useListFilters'
 import { formatInZone } from '../lib/format'
 
 const PAGE_SIZE = 50
 const TONES = ['lavender', 'mint', 'cream']
+
+/** The dates a customer list can be narrowed by. The first is the default. */
+const DATE_FIELDS = [
+  { value: 'lastVisit', label: 'Last visit' },
+  { value: 'added', label: 'Added' },
+]
 
 const fmtDate = (iso, timeZone) =>
   (iso ? formatInZone(iso, timeZone, { year: 'numeric', month: 'numeric', day: 'numeric' }) : '—')
@@ -59,14 +66,21 @@ function CustomerDetail({ customer: c, timeline }) {
 
 function CustomerTable({ customers, loading, expanded, onToggle, timeline }) {
   const timeZone = useBusinessTimeZone()
+  // With the page using the full width, a wide screen has room for when each customer was
+  // added — the other date the list can be filtered on. Below that it would squeeze the name.
+  const wide = useMediaQuery(WIDE)
+  const columns = wide ? 7 : 6
   return (
     <table className="w-full table-fixed border-separate border-spacing-0 text-left text-sm">
+      {/* Each column has a floor and grows with the page, so on a wide screen the room is shared
+          out instead of all going to the name. */}
       <colgroup>
         <col />
-        <col className="w-40" />
-        <col className="w-[26%]" />
+        <col className="w-[max(11rem,14%)]" />
+        <col className="w-[24%]" />
         <col className="w-20" />
-        <col className="w-32" />
+        <col className="w-[max(8rem,11%)]" />
+        {wide && <col className="w-[max(8rem,11%)]" />}
         <col className="w-12" />
       </colgroup>
       <thead className="sticky top-0 z-10 bg-panel/90 backdrop-blur">
@@ -76,6 +90,7 @@ function CustomerTable({ customers, loading, expanded, onToggle, timeline }) {
           <th scope="col" className={tableHead}>Email</th>
           <th scope="col" className={`${tableHead} text-right`}>Visits</th>
           <th scope="col" className={tableHead}>Last visit</th>
+          {wide && <th scope="col" className={tableHead}>Added</th>}
           <th scope="col" className={tableHead}><span className="sr-only">Details</span></th>
         </tr>
       </thead>
@@ -88,7 +103,7 @@ function CustomerTable({ customers, loading, expanded, onToggle, timeline }) {
                 <span className="h-3 w-32 rounded-full bg-panel" />
               </div>
             </td>
-            {[24, 36, 8, 16].map((w, j) => (
+            {(wide ? [24, 36, 8, 16, 16] : [24, 36, 8, 16]).map((w, j) => (
               <td key={j} className={tableCell}><span className="block h-3 rounded-full bg-panel" style={{ width: `${w * 4}px`, maxWidth: '100%' }} /></td>
             ))}
             <td className={tableCell} />
@@ -118,13 +133,14 @@ function CustomerTable({ customers, loading, expanded, onToggle, timeline }) {
                   </button>
                 </td>
                 <td className={`${tableCell} truncate tabular-nums text-ink-soft`}>{c.phone}</td>
-                <td className={`${tableCell} truncate text-ink-soft`}>{c.email ?? '—'}</td>
+                <td className={`${tableCell} truncate text-ink-soft`}>{c.email || '—'}</td>
                 <td className={`${tableCell} text-right font-semibold tabular-nums`}>{c.totalVisits}</td>
                 <td className={`${tableCell} text-ink-soft`}>{fmtDate(c.lastVisit, timeZone)}</td>
+                {wide && <td className={`${tableCell} text-ink-soft`}>{fmtDate(c.createdAt, timeZone)}</td>}
                 <td className={tableCell}><Chevron open={open} /></td>
               </motion.tr>
               <tr>
-                <td colSpan={6} className="p-0">
+                <td colSpan={columns} className="p-0">
                   <AnimatePresence initial={false}>
                     {open && (
                       <motion.div
@@ -188,24 +204,22 @@ function CustomerCards({ customers, expanded, onToggle, timeline }) {
 
 export default function Customers() {
   const qc = useQueryClient()
-  const [params] = useSearchParams()
-  // Seeded from the dashboard search box (/customers?q=…)
-  const [search, setSearch] = useState(() => params.get('q') ?? '')
+  // Search and date range live in the address bar; the dashboard search box sends ?q=… here.
+  const filters = useListFilters({ dateFields: DATE_FIELDS })
   const [showForm, setShowForm] = useState(false)
   const [expanded, setExpanded] = useState(null)
   const [form, setForm] = useState({ name: '', phone: '', email: '', address: '' })
 
   const isDesktop = useMediaQuery(DESKTOP)
-  const term = useDebounced(search.trim())
 
   // Pages are fetched by cursor as the list is scrolled, so the first screen costs the same
   // whether the business has fifty customers or a million.
   const list = useInfiniteQuery({
-    queryKey: ['customers', 'list', term],
+    queryKey: ['customers', 'list', filters.query],
     // `signal` cancels a search that has been superseded before its answer arrives.
     queryFn: ({ pageParam, signal }) =>
       api.get('/customers', {
-        params: { search: term || undefined, cursor: pageParam ?? undefined, pageSize: PAGE_SIZE },
+        params: { ...filters.query, cursor: pageParam ?? undefined, pageSize: PAGE_SIZE },
         signal,
       }).then(unwrap),
     initialPageParam: null,
@@ -239,7 +253,7 @@ export default function Customers() {
 
   return (
     <MotionConfig reducedMotion="user">
-      <div className="mx-auto max-w-5xl">
+      <div className="w-full">
         <PageHeader
           title="Customers"
           action={
@@ -274,21 +288,13 @@ export default function Customers() {
         )}
 
         <Card>
-          <div className="mb-4 flex items-center gap-2 rounded-pill bg-panel px-4 py-2.5">
-            <svg viewBox="0 0 24 24" className="h-4 w-4 text-muted" fill="none" stroke="currentColor" strokeWidth="2">
-              <circle cx="11" cy="11" r="7" /><path d="m21 21-4.3-4.3" />
-            </svg>
-            <input
-              placeholder="Search by name, phone or email…"
-              className="w-full bg-transparent text-sm outline-none placeholder:text-muted"
-              maxLength={100}
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-            />
-          </div>
+          <ListFilters filters={filters} dateFields={DATE_FIELDS} noun="customers"
+            placeholder="Search name, phone or email" />
 
           {isError && <EmptyState message="Couldn't load customers. Please try again." />}
-          {empty && <EmptyState message="No customers found." />}
+          {empty && (
+            <EmptyState message={filters.active ? 'No customers match these filters.' : 'No customers yet.'} />
+          )}
           {isLoading && !isDesktop && <EmptyState message="Loading customers…" />}
 
           {/* On a desktop this box is the scroller: the header row sticks to its top and only

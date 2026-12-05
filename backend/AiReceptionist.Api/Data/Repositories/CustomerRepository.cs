@@ -6,7 +6,10 @@ namespace AiReceptionist.Api.Data.Repositories;
 
 public interface ICustomerRepository
 {
-    Task<CursorPage<Customer>> ListAsync(int orgId, string? search, KeysetCursor? after, int pageSize);
+    /// <summary>A page of customers, most recent visit first, narrowed by <paramref name="filter"/>;
+    /// its date range applies to <paramref name="dateField"/>.</summary>
+    Task<CursorPage<Customer>> ListAsync(int orgId, ListFilter filter, CustomerDateField dateField,
+        KeysetCursor? after, int pageSize);
     Task<Customer?> GetAsync(int orgId, int id);
     Task<Customer?> FindReturningAsync(int orgId, string? phone, string? email, string? name);
     /// <summary>Everyone on record under a phone number, most recently seen first. A household or
@@ -32,33 +35,50 @@ public class CustomerRepository : ICustomerRepository
     // The order is LastVisit DESC, Id DESC, and LastVisit is nullable. Customers who have never
     // visited sort last, so the list is read as two ordered runs — visited, then never visited —
     // each of which is a plain range on IX_Customers_Org_LastVisit.
-    public async Task<CursorPage<Customer>> ListAsync(int orgId, string? search, KeysetCursor? after, int pageSize)
+    //
+    // A search matches name, phone or email as text, and — when it reads as part of a phone
+    // number — the phone digit for digit, so "(555) 010" finds "+15550100151".
+    public async Task<CursorPage<Customer>> ListAsync(int orgId, ListFilter f, CustomerDateField dateField,
+        KeysetCursor? after, int pageSize)
     {
-        var filter = "OrganizationId = @orgId AND IsDeleted = 0" +
-                     (string.IsNullOrWhiteSpace(search) ? "" : " AND (Name LIKE @s OR Phone LIKE @s OR Email LIKE @s)");
+        var filter = "OrganizationId = @orgId AND IsDeleted = false";
+        if (f.Pattern is not null)
+            filter += f.PhoneDigitsPattern is null
+                ? " AND (Name ILIKE @s OR Phone ILIKE @s OR Email ILIKE @s)"
+                : " AND (Name ILIKE @s OR Phone ILIKE @s OR Email ILIKE @s OR regexp_replace(Phone, '[^0-9]', '', 'g') LIKE @digits)";
+
+        var dated = dateField == CustomerDateField.Added ? "CreatedAt" : "LastVisit";
+        if (f.FromUtc is not null) filter += $" AND {dated} >= @from";
+        if (f.BeforeUtc is not null) filter += $" AND {dated} < @before";
+        // A range on the last visit already excludes everyone who has never visited.
+        var neverVisited = !(dateField == CustomerDateField.LastVisit && f.HasDateRange);
 
         var runs = new List<string>(2);
         if (after is null)
-            runs.Add(Run("LastVisit IS NOT NULL", "LastVisit DESC, Id DESC"));
+            runs.Add(Run("LastVisit IS NOT NULL", "LastVisit DESC NULLS LAST, Id DESC"));
         else if (after.Value.At is not null)
             // "<= AND (< OR)" rather than "< OR (= AND <)": the leading comparison is one the
             // index can seek on, where a top-level OR would fall back to scanning.
-            runs.Add(Run("LastVisit <= @lv AND (LastVisit < @lv OR Id < @id)", "LastVisit DESC, Id DESC"));
-        runs.Add(Run("LastVisit IS NULL" + (after is { At: null } ? " AND Id < @id" : ""), "Id DESC"));
+            runs.Add(Run("LastVisit <= @lv AND (LastVisit < @lv OR Id < @id)", "LastVisit DESC NULLS LAST, Id DESC"));
+        if (neverVisited)
+            runs.Add(Run("LastVisit IS NULL" + (after is { At: null } ? " AND Id < @id" : ""), "Id DESC"));
+        if (runs.Count == 0) return new CursorPage<Customer> { Items = [], NextCursor = null };
 
         var p = new DynamicParameters();
         p.Add("orgId", orgId);
-        p.Add("s", $"%{SqlUtil.EscapeLike(search ?? "")}%");
+        p.Add("s", f.Pattern, System.Data.DbType.String);
+        p.Add("digits", f.PhoneDigitsPattern, System.Data.DbType.String);
+        p.Add("from", f.FromUtc, System.Data.DbType.DateTime2);
+        p.Add("before", f.BeforeUtc, System.Data.DbType.DateTime2);
         // One more than asked for: its presence is what says another page exists.
         p.Add("take", pageSize + 1);
         p.Add("id", after?.Id, System.Data.DbType.Int32);
-        // Typed explicitly: left to inference this is sent as DATETIME, whose 3ms rounding would
-        // stop the cursor comparing equal to the row it was taken from.
+        // Typed explicitly, so a cursor with no date still reaches the database as a timestamp.
         p.Add("lv", after?.At, System.Data.DbType.DateTime2);
 
         using var conn = _db.Create();
         var rows = (await conn.QueryAsync<Customer>(
-            $"SELECT TOP (@take) * FROM ({string.Join(" UNION ALL ", runs)}) c ORDER BY LastVisit DESC, Id DESC", p)).AsList();
+            $"SELECT * FROM ({string.Join(" UNION ALL ", runs)}) c ORDER BY LastVisit DESC NULLS LAST, Id DESC LIMIT @take", p)).AsList();
 
         var items = rows.Take(pageSize).ToList();
         return new CursorPage<Customer>
@@ -68,14 +88,14 @@ public class CustomerRepository : ICustomerRepository
         };
 
         string Run(string range, string order) =>
-            $"SELECT * FROM (SELECT TOP (@take) * FROM Customers WHERE {filter} AND {range} ORDER BY {order}) r";
+            $"SELECT * FROM (SELECT * FROM Customers WHERE {filter} AND {range} ORDER BY {order} LIMIT @take) r";
     }
 
     public async Task<Customer?> GetAsync(int orgId, int id)
     {
         using var conn = _db.Create();
         return await conn.QuerySingleOrDefaultAsync<Customer>(
-            "SELECT * FROM Customers WHERE OrganizationId = @orgId AND Id = @id AND IsDeleted = 0", new { orgId, id });
+            "SELECT * FROM Customers WHERE OrganizationId = @orgId AND Id = @id AND IsDeleted = false", new { orgId, id });
     }
 
     // Returning-customer detection order (SRS §7): phone → email → name.
@@ -84,23 +104,23 @@ public class CustomerRepository : ICustomerRepository
     public async Task<Customer?> FindReturningAsync(int orgId, string? phone, string? email, string? name)
     {
         using var conn = _db.Create();
-        const string baseSql = "SELECT TOP 1 * FROM Customers WHERE OrganizationId = @orgId AND IsDeleted = 0 AND ";
+        const string baseSql = "SELECT * FROM Customers WHERE OrganizationId = @orgId AND IsDeleted = false AND ";
         Customer? found = null;
         if (!string.IsNullOrWhiteSpace(phone))
         {
             var normalized = PhoneUtil.Normalize(phone);
-            found = await conn.QueryFirstOrDefaultAsync<Customer>(baseSql + "Phone = @normalized",
+            found = await conn.QueryFirstOrDefaultAsync<Customer>(baseSql + "Phone = @normalized LIMIT 1",
                 new { orgId, normalized });
             // Fallback: match on trailing digits (handles missing country code either way)
             if (found is null && normalized.TrimStart('+').Length >= 7)
                 found = await conn.QueryFirstOrDefaultAsync<Customer>(
-                    baseSql + "REPLACE(Phone,'+','') LIKE '%' + @tail",
+                    baseSql + "replace(Phone,'+','') LIKE '%' || @tail LIMIT 1",
                     new { orgId, tail = Tail(normalized) });
         }
         if (found is null && !string.IsNullOrWhiteSpace(email))
-            found = await conn.QueryFirstOrDefaultAsync<Customer>(baseSql + "Email = @email", new { orgId, email });
+            found = await conn.QueryFirstOrDefaultAsync<Customer>(baseSql + "lower(Email) = lower(@email) LIMIT 1", new { orgId, email });
         if (found is null && !string.IsNullOrWhiteSpace(name))
-            found = await conn.QueryFirstOrDefaultAsync<Customer>(baseSql + "Name = @name", new { orgId, name });
+            found = await conn.QueryFirstOrDefaultAsync<Customer>(baseSql + "lower(Name) = lower(@name) LIMIT 1", new { orgId, name });
         return found;
 
         static string Tail(string normalized)
@@ -122,10 +142,11 @@ public class CustomerRepository : ICustomerRepository
 
         using var conn = _db.Create();
         var rows = await conn.QueryAsync<Customer>(@"
-            SELECT TOP 10 * FROM Customers
-            WHERE OrganizationId = @orgId AND IsDeleted = 0
-              AND (Phone = @normalized OR (LEN(@tail) >= 7 AND REPLACE(Phone,'+','') LIKE '%' + @tail))
-            ORDER BY CASE WHEN Phone = @normalized THEN 0 ELSE 1 END, LastVisit DESC, Id DESC",
+            SELECT * FROM Customers
+            WHERE OrganizationId = @orgId AND IsDeleted = false
+              AND (Phone = @normalized OR (length(@tail) >= 7 AND replace(Phone,'+','') LIKE '%' || @tail))
+            ORDER BY CASE WHEN Phone = @normalized THEN 0 ELSE 1 END, LastVisit DESC NULLS LAST, Id DESC
+            LIMIT 10",
             new { orgId, normalized, tail });
         return rows.AsList();
     }
@@ -136,8 +157,8 @@ public class CustomerRepository : ICustomerRepository
         using var conn = _db.Create();
         return await conn.ExecuteScalarAsync<int>(@"
             INSERT INTO Customers (OrganizationId, Name, Phone, Email, Address, Notes, FirstVisit, TotalVisits)
-            OUTPUT INSERTED.Id
-            VALUES (@OrganizationId, @Name, @Phone, @Email, @Address, @Notes, GETUTCDATE(), 0)", c);
+            VALUES (@OrganizationId, @Name, @Phone, @Email, @Address, @Notes, (now() AT TIME ZONE 'utc'), 0)
+            RETURNING Id", c);
     }
 
     public async Task UpdateAsync(Customer c)
@@ -146,13 +167,13 @@ public class CustomerRepository : ICustomerRepository
         using var conn = _db.Create();
         await conn.ExecuteAsync(@"
             UPDATE Customers SET Name=@Name, Phone=@Phone, Email=@Email, Address=@Address, Notes=@Notes
-            WHERE OrganizationId=@OrganizationId AND Id=@Id AND IsDeleted=0", c);
+            WHERE OrganizationId=@OrganizationId AND Id=@Id AND IsDeleted = false", c);
     }
 
     public async Task SoftDeleteAsync(int orgId, int id)
     {
         using var conn = _db.Create();
-        await conn.ExecuteAsync("UPDATE Customers SET IsDeleted=1 WHERE OrganizationId=@orgId AND Id=@id",
+        await conn.ExecuteAsync("UPDATE Customers SET IsDeleted = true WHERE OrganizationId=@orgId AND Id=@id",
             new { orgId, id });
     }
 

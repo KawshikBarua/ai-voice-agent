@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- One-off copy of the live SQL Server database into the PostgreSQL schema. Run it once, during
+       the switch-over, from a machine that can reach both servers. See README.md. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RollForward>LatestMajor</RollForward>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Dapper" Version="2.1.35" />
+    <PackageReference Include="Microsoft.Data.SqlClient" Version="5.2.2" />
+    <PackageReference Include="Npgsql" Version="8.0.9" />
+  </ItemGroup>
+
+  <!-- The same schema the applications apply at start-up, so the target is created exactly as they
+       would create it. -->
+  <ItemGroup>
+    <Compile Include="..\Shared\DatabaseSchema.cs" Link="Schema\DatabaseSchema.cs" />
+    <Compile Include="..\Shared\SchemaRunner.cs" Link="Schema\SchemaRunner.cs" />
+    <Compile Include="..\Shared\NpgsqlSettings.cs" Link="Schema\NpgsqlSettings.cs" />
+  </ItemGroup>
+
+</Project>

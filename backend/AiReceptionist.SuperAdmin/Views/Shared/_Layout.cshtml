@@ -24,6 +24,7 @@
             <a class="@Active("Landing")" asp-controller="Landing" asp-action="Index">Landing page</a>
             <a class="@Active("Pricing")" asp-controller="Pricing" asp-action="Index">Pricing</a>
             <a class="@Active("Billing")" asp-controller="Billing" asp-action="Index">Billing</a>
+            <a class="@Active("RequestLogs")" asp-controller="RequestLogs" asp-action="Index">Request logs</a>
         </nav>
         <div class="sidebar-foot">
             <strong>@(User.Identity?.Name ?? "Platform admin")</strong>

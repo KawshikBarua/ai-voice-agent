@@ -1,0 +1,123 @@
+@model RequestLogListViewModel
+@{
+    ViewData["Title"] = "Request logs";
+    var f = Model.Filter;
+}
+
+<div class="page-head">
+    <div>
+        <h1>Request logs</h1>
+        <p>
+            Every call to the tenant API: what came in and what went out, from the web app, the voice
+            agent, this console and the LiveKit and Stripe webhooks. Times are UTC.
+        </p>
+    </div>
+</div>
+
+<form class="filters" method="get" asp-action="Index">
+    <select name="orgId">
+        <option value="">All organizations</option>
+        @foreach (var org in Model.Organizations)
+        {
+            <option value="@org.Id" selected="@(f.OrgId == org.Id)">@org.Name</option>
+        }
+    </select>
+    <select name="source">
+        <option value="">All sources</option>
+        @foreach (var source in RequestLogListViewModel.Sources)
+        {
+            <option value="@source" selected="@(f.Source == source)">@RequestLogListViewModel.SourceLabel(source)</option>
+        }
+    </select>
+    <select name="outcome">
+        <option value="">All results</option>
+        <option value="errors" selected="@(f.Outcome == "errors")">Errors (400+)</option>
+        <option value="failures" selected="@(f.Outcome == "failures")">Server failures (500+)</option>
+    </select>
+    <input type="text" name="path" value="@f.Path" placeholder="Path contains…" />
+    <input type="text" name="callId" value="@f.CallId" placeholder="Call id" />
+    <input type="date" name="from" value="@f.From?.ToString("yyyy-MM-dd")" title="From (UTC)" />
+    <input type="date" name="to" value="@f.To?.ToString("yyyy-MM-dd")" title="To (UTC)" />
+    <button class="btn small" type="submit">Search</button>
+    @if (Model.IsFiltered)
+    {
+        <a class="btn small outline" asp-action="Index">Clear</a>
+    }
+</form>
+
+@if (!string.IsNullOrWhiteSpace(f.CallId))
+{
+    <p class="note">Showing every request the voice agent made during call <span class="mono">@f.CallId</span>, newest first.</p>
+}
+
+<div class="card">
+    <div class="table-wrap">
+        <table>
+            <thead>
+            <tr>
+                <th>Time (UTC)</th>
+                <th>Source</th>
+                <th>Organization</th>
+                <th>Request</th>
+                <th>Status</th>
+                <th>Took</th>
+            </tr>
+            </thead>
+            <tbody>
+            @if (Model.Rows.Count == 0)
+            {
+                <tr>
+                    <td colspan="6" class="empty">
+                        @(Model.IsFiltered ? "No requests match these filters." : "No requests have been logged yet.")
+                    </td>
+                </tr>
+            }
+            @foreach (var row in Model.Rows)
+            {
+                <tr>
+                    <td class="mono">@row.OccurredAt.ToString("yyyy-MM-dd HH:mm:ss")</td>
+                    <td>@RequestLogListViewModel.SourceLabel(row.Source)</td>
+                    <td>
+                        @if (row.OrganizationId is { } orgId)
+                        {
+                            <a asp-controller="Organizations" asp-action="Details" asp-route-id="@orgId">@(row.OrganizationName ?? $"#{orgId}")</a>
+                        }
+                        else
+                        {
+                            <span class="note">None</span>
+                        }
+                    </td>
+                    <td class="org-name">
+                        <a asp-action="Details" asp-route-id="@row.Id"><span class="mono">@row.Method @row.Path</span></a>
+                        @if (row.CallId is not null)
+                        {
+                            <small>
+                                Call <a asp-action="Index" asp-route-callId="@row.CallId" class="mono">@row.CallId</a>
+                            </small>
+                        }
+                    </td>
+                    <td><span class="@RequestLogListViewModel.StatusChip(row.StatusCode)">@row.StatusCode</span></td>
+                    <td>@row.DurationMs ms</td>
+                </tr>
+            }
+            </tbody>
+        </table>
+    </div>
+</div>
+
+<div class="filters" style="margin-top: 14px;">
+    @if (f.Before is not null)
+    {
+        <a class="btn small outline" asp-action="Index" asp-all-route-data="@Model.RouteValues()">Newest</a>
+    }
+    @if (Model.NextBefore is { } next)
+    {
+        <a class="btn small outline" asp-action="Index" asp-all-route-data="@Model.RouteValues(next)">Older requests</a>
+    }
+</div>
+
+<p class="note">
+    Passwords, tokens, API keys, signatures and card details were masked (***) by the API before
+    anything was stored. Bodies longer than the configured limit are cut and marked. Entries are deleted
+    after the retention period set in the API's RequestLogging settings.
+</p>

@@ -31,34 +31,34 @@ public class OrganizationRepository : IOrganizationRepository
                o.AgentRestricted, o.AgentRestrictedAt, o.AgentRestrictedReason,
                o.TrialStartedAt, o.TrialEndsAt,
                (SELECT COUNT(*) FROM Users u
-                  WHERE u.OrganizationId = o.Id AND u.IsDeleted = 0 AND u.Role <> 'SuperAdmin') AS UserCount,
+                  WHERE u.OrganizationId = o.Id AND u.IsDeleted = false AND u.Role <> 'SuperAdmin') AS UserCount,
                (SELECT COUNT(*) FROM Customers c
-                  WHERE c.OrganizationId = o.Id AND c.IsDeleted = 0) AS CustomerCount,
+                  WHERE c.OrganizationId = o.Id AND c.IsDeleted = false) AS CustomerCount,
                (SELECT COUNT(*) FROM Appointments a
-                  WHERE a.OrganizationId = o.Id AND a.IsDeleted = 0) AS AppointmentCount,
+                  WHERE a.OrganizationId = o.Id AND a.IsDeleted = false) AS AppointmentCount,
                (SELECT COUNT(*) FROM Appointments a
-                  WHERE a.OrganizationId = o.Id AND a.IsDeleted = 0
-                    AND a.StartAt > GETUTCDATE() AND a.Status IN ('Scheduled','Confirmed')) AS UpcomingAppointments,
-               (SELECT ISNULL(SUM(a.Amount),0) FROM Appointments a
-                  WHERE a.OrganizationId = o.Id AND a.IsDeleted = 0 AND a.PaymentStatus = 'Paid') AS Revenue,
-               (SELECT ISNULL(SUM(a.Amount),0) FROM Appointments a
-                  WHERE a.OrganizationId = o.Id AND a.IsDeleted = 0 AND a.PaymentStatus = 'Paid'
+                  WHERE a.OrganizationId = o.Id AND a.IsDeleted = false
+                    AND a.StartAt > (now() AT TIME ZONE 'utc') AND a.Status IN ('Scheduled','Confirmed')) AS UpcomingAppointments,
+               (SELECT COALESCE(SUM(a.Amount),0) FROM Appointments a
+                  WHERE a.OrganizationId = o.Id AND a.IsDeleted = false AND a.PaymentStatus = 'Paid') AS Revenue,
+               (SELECT COALESCE(SUM(a.Amount),0) FROM Appointments a
+                  WHERE a.OrganizationId = o.Id AND a.IsDeleted = false AND a.PaymentStatus = 'Paid'
                     AND a.StartAt >= @since) AS Revenue30d,
-               (SELECT ISNULL(SUM(a.Amount),0) FROM Appointments a
-                  WHERE a.OrganizationId = o.Id AND a.IsDeleted = 0 AND a.PaymentStatus = 'Unpaid'
+               (SELECT COALESCE(SUM(a.Amount),0) FROM Appointments a
+                  WHERE a.OrganizationId = o.Id AND a.IsDeleted = false AND a.PaymentStatus = 'Unpaid'
                     AND a.Status <> 'Cancelled') AS Outstanding,
                (SELECT COUNT(*) FROM CallLogs cl
-                  WHERE cl.OrganizationId = o.Id AND cl.IsDeleted = 0) AS TotalCalls,
+                  WHERE cl.OrganizationId = o.Id AND cl.IsDeleted = false) AS TotalCalls,
                (SELECT COUNT(*) FROM CallLogs cl
-                  WHERE cl.OrganizationId = o.Id AND cl.IsDeleted = 0 AND cl.StartedAt >= @since) AS Calls30d,
+                  WHERE cl.OrganizationId = o.Id AND cl.IsDeleted = false AND cl.StartedAt >= @since) AS Calls30d,
                (SELECT COUNT(*) FROM CallLogs cl
-                  WHERE cl.OrganizationId = o.Id AND cl.IsDeleted = 0 AND cl.Status = 'Missed') AS MissedCalls,
+                  WHERE cl.OrganizationId = o.Id AND cl.IsDeleted = false AND cl.Status = 'Missed') AS MissedCalls,
                (SELECT COUNT(*) FROM CallLogs cl
-                  WHERE cl.OrganizationId = o.Id AND cl.IsDeleted = 0 AND cl.Status = 'Transferred') AS TransferredCalls,
+                  WHERE cl.OrganizationId = o.Id AND cl.IsDeleted = false AND cl.Status = 'Transferred') AS TransferredCalls,
                (SELECT MAX(cl.StartedAt) FROM CallLogs cl
-                  WHERE cl.OrganizationId = o.Id AND cl.IsDeleted = 0) AS LastCallAt,
+                  WHERE cl.OrganizationId = o.Id AND cl.IsDeleted = false) AS LastCallAt,
                ac.AgentId, ac.PhoneNumber, ac.LastSyncedAt,
-               ISNULL(ac.Enabled, 0) AS AgentEnabled,
+               COALESCE(ac.Enabled, false) AS AgentEnabled,
                s.PlanName, s.BillingCycle, s.Amount AS SubscriptionAmount,
                s.Currency AS SubscriptionCurrency, s.CurrentPeriodEnd, s.GraceDays, s.AutoSuspend,
                s.PlanId, s.IncludedMinutes, s.OverageRatePerMinute, s.StripeStatus,
@@ -68,14 +68,14 @@ public class OrganizationRepository : IOrganizationRepository
         FROM Organizations o
         LEFT JOIN AgentConfig ac ON ac.OrganizationId = o.Id
         LEFT JOIN OrganizationSubscriptions s ON s.OrganizationId = o.Id
-        WHERE o.IsDeleted = 0";
+        WHERE o.IsDeleted = false";
 
     public async Task<IReadOnlyList<OrganizationRow>> ListAsync(string? search = null)
     {
         using var conn = _db.Create();
         var sql = RowSelect;
         if (!string.IsNullOrWhiteSpace(search))
-            sql += " AND (o.Name LIKE @term OR o.Email LIKE @term OR o.Industry LIKE @term OR o.Phone LIKE @term)";
+            sql += " AND (o.Name ILIKE @term OR o.Email ILIKE @term OR o.Industry ILIKE @term OR o.Phone ILIKE @term)";
         sql += " ORDER BY o.Name";
 
         var rows = (await conn.QueryAsync<OrganizationRow>(sql,
@@ -162,8 +162,8 @@ public class OrganizationRepository : IOrganizationRepository
         await conn.ExecuteAsync(@"
             UPDATE Organizations
             SET IsActive = @active,
-                SuspendedAt = CASE WHEN @active = 1 THEN NULL ELSE ISNULL(SuspendedAt, GETUTCDATE()) END,
-                SuspendedReason = CASE WHEN @active = 1 THEN NULL ELSE @reason END
+                SuspendedAt = CASE WHEN @active THEN NULL ELSE COALESCE(SuspendedAt, (now() AT TIME ZONE 'utc')) END,
+                SuspendedReason = CASE WHEN @active THEN NULL ELSE @reason END
             WHERE Id = @orgId", new { orgId, active, reason });
     }
 
@@ -171,12 +171,13 @@ public class OrganizationRepository : IOrganizationRepository
     {
         using var conn = _db.Create();
         var rows = await conn.QueryAsync<CallRow>(@"
-            SELECT TOP (@take) cl.Id, cl.FromNumber, cl.Status, cl.DurationSeconds, cl.Summary,
+            SELECT cl.Id, cl.FromNumber, cl.Status, cl.DurationSeconds, cl.Summary,
                    cl.StartedAt, c.Name AS CustomerName
             FROM CallLogs cl
             LEFT JOIN Customers c ON c.Id = cl.CustomerId
-            WHERE cl.OrganizationId = @orgId AND cl.IsDeleted = 0
-            ORDER BY cl.StartedAt DESC", new { orgId, take });
+            WHERE cl.OrganizationId = @orgId AND cl.IsDeleted = false
+            ORDER BY cl.StartedAt DESC
+            LIMIT @take", new { orgId, take });
         return rows.ToList();
     }
 
@@ -184,13 +185,14 @@ public class OrganizationRepository : IOrganizationRepository
     {
         using var conn = _db.Create();
         var rows = await conn.QueryAsync<AppointmentRow>(@"
-            SELECT TOP (@take) a.Id, a.StartAt, a.Status, a.PaymentStatus, a.Amount,
+            SELECT a.Id, a.StartAt, a.Status, a.PaymentStatus, a.Amount,
                    c.Name AS CustomerName, s.Name AS ServiceName
             FROM Appointments a
             LEFT JOIN Customers c ON c.Id = a.CustomerId
             LEFT JOIN Services s ON s.Id = a.ServiceId
-            WHERE a.OrganizationId = @orgId AND a.IsDeleted = 0
-            ORDER BY a.StartAt DESC", new { orgId, take });
+            WHERE a.OrganizationId = @orgId AND a.IsDeleted = false
+            ORDER BY a.StartAt DESC
+            LIMIT @take", new { orgId, take });
         return rows.ToList();
     }
 
@@ -198,10 +200,12 @@ public class OrganizationRepository : IOrganizationRepository
     {
         using var conn = _db.Create();
         var rows = await conn.QueryAsync<MonthlyPoint>(@"
-            SELECT MONTH(StartedAt) AS Month, COUNT(*) AS Value
+            SELECT EXTRACT(MONTH FROM StartedAt)::int AS Month, COUNT(*)::int AS Value
             FROM CallLogs
-            WHERE OrganizationId = @orgId AND IsDeleted = 0 AND YEAR(StartedAt) = @year
-            GROUP BY MONTH(StartedAt) ORDER BY Month", new { orgId, year });
+            WHERE OrganizationId = @orgId AND IsDeleted = false
+              AND StartedAt >= make_timestamp(@year, 1, 1, 0, 0, 0)
+              AND StartedAt < make_timestamp(@year + 1, 1, 1, 0, 0, 0)
+            GROUP BY 1 ORDER BY 1", new { orgId, year });
         return rows.ToList();
     }
 

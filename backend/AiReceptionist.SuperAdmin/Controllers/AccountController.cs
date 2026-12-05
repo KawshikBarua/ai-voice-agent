@@ -1,21 +1,29 @@
 using System.Security.Claims;
 using AiReceptionist.SuperAdmin.Data.Repositories;
 using AiReceptionist.SuperAdmin.Models;
+using AiReceptionist.SuperAdmin.Security;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 
 namespace AiReceptionist.SuperAdmin.Controllers;
 
 [Route("account")]
 public class AccountController : Controller
 {
+    /// <summary>Rate limiting policy for sign-in attempts; configured in Program.cs.</summary>
+    public const string LoginPolicy = "console-login";
+
     private readonly IPlatformAuthRepository _auth;
     private readonly ILogger<AccountController> _logger;
 
-    public AccountController(IPlatformAuthRepository auth, ILogger<AccountController> logger)
+    private readonly ConsoleMfa _mfa;
+
+    public AccountController(IPlatformAuthRepository auth, ILogger<AccountController> logger, ConsoleMfa mfa)
     {
+        _mfa = mfa;
         _auth = auth;
         _logger = logger;
     }
@@ -31,6 +39,7 @@ public class AccountController : Controller
     [AllowAnonymous]
     [HttpPost("login")]
     [ValidateAntiForgeryToken]
+    [EnableRateLimiting(LoginPolicy)]
     public async Task<IActionResult> Login(LoginInput input, string? returnUrl = null)
     {
         ViewData["ReturnUrl"] = returnUrl;
@@ -39,11 +48,13 @@ public class AccountController : Controller
 
         // One message for "no such account", "not a super admin" and "wrong password": telling
         // them apart would let anyone enumerate which addresses are platform operators.
-        if (user is null || !Verify(input.Password, user.PasswordHash))
+        // The code is checked only after the password, and fails with the same message.
+        if (user is null || !Verify(input.Password, user.PasswordHash) ||
+            !_mfa.Verify(user.Id, input.Code, DateTimeOffset.UtcNow))
         {
             _logger.LogWarning("Failed super admin sign-in for {Email} from {Ip}.",
                 input.Email, HttpContext.Connection.RemoteIpAddress);
-            ModelState.AddModelError(string.Empty, "Incorrect email or password.");
+            ModelState.AddModelError(string.Empty, _mfa.Enabled ? "Incorrect email, password or code." : "Incorrect email or password.");
             return View(input);
         }
 

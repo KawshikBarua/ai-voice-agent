@@ -1,4 +1,4 @@
-﻿using AiReceptionist.Api.Common;
+using AiReceptionist.Api.Common;
 using AiReceptionist.Api.Data.Repositories;
 using AiReceptionist.Api.Domain;
 using Microsoft.AspNetCore.Authorization;
@@ -14,19 +14,31 @@ public class CustomersController : ControllerBase
     private readonly ICustomerRepository _customers;
     private readonly ITenantProvider _tenant;
     private readonly IAuditRepository _audit;
+    private readonly ISettingsRepository _settings;
 
-    public CustomersController(ICustomerRepository customers, ITenantProvider tenant, IAuditRepository audit)
+    public CustomersController(ICustomerRepository customers, ITenantProvider tenant, IAuditRepository audit,
+        ISettingsRepository settings)
     {
         _customers = customers;
         _tenant = tenant;
         _audit = audit;
+        _settings = settings;
     }
 
-    private const int MaxSearchLength = 100;
-
+    /// <summary>
+    /// Customers, most recent visit first. <paramref name="search"/> matches name, phone and
+    /// email; <paramref name="from"/> and <paramref name="to"/> are days (yyyy-MM-dd, both
+    /// included) on the business's own calendar, applied to <paramref name="dateField"/>.
+    /// </summary>
     [HttpGet]
-    public async Task<IActionResult> List([FromQuery] string? search, [FromQuery] string? cursor, [FromQuery] int pageSize = 20)
+    public async Task<IActionResult> List([FromQuery] string? search, [FromQuery] string? from,
+        [FromQuery] string? to, [FromQuery] CustomerDateField dateField = CustomerDateField.LastVisit,
+        [FromQuery] string? cursor = null, [FromQuery] int pageSize = 20)
     {
+        var org = await _settings.GetOrganizationAsync(_tenant.OrganizationId);
+        if (!ListFilter.TryCreate(search, from, to, TenantTime.Resolve(org?.Timezone), out var filter, out var error))
+            return BadRequest(ApiResponse<object>.Fail(error!));
+
         KeysetCursor? after = null;
         if (!string.IsNullOrEmpty(cursor))
         {
@@ -35,12 +47,8 @@ public class CustomersController : ControllerBase
             after = parsed;
         }
 
-        // Bounded so a caller cannot hand the database an arbitrarily long pattern to match.
-        search = search?.Trim();
-        if (search?.Length > MaxSearchLength) search = search[..MaxSearchLength];
-
         return Ok(ApiResponse<CursorPage<Customer>>.Ok(
-            await _customers.ListAsync(_tenant.OrganizationId, search, after, Math.Clamp(pageSize, 1, 100))));
+            await _customers.ListAsync(_tenant.OrganizationId, filter, dateField, after, Math.Clamp(pageSize, 1, 100))));
     }
 
     [HttpGet("{id:int}")]

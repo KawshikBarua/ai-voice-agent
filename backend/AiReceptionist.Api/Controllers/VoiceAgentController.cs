@@ -78,6 +78,8 @@ public class VoiceAgentController : ControllerBase
         var flow = CallFlowBuilder.Build(IndustryTemplates.Resolve(org.Industry), hasServiceArea,
             agent.TransferNumber, prompt);
         var tz = TenantTime.Resolve(org.Timezone);
+        var tts = _config["LiveKit:Tts"] ?? "google/gemini-3.8-flash-lite-tts";
+        var connection = await _connection.GetEffectiveAsync();
 
         return Ok(new
         {
@@ -91,9 +93,10 @@ public class VoiceAgentController : ControllerBase
             models = new
             {
                 stt = _config["LiveKit:Stt"] ?? "deepgram/nova-3",
-                llm = _config["LiveKit:Llm"] ?? "google/gemini-3-flash",
-                tts = _config["LiveKit:Tts"] ?? "deepgram/aura-2",
-                voice = AgentVoices.Find(agent.Voice, (await _connection.GetEffectiveAsync()).DefaultVoiceId).TtsVoice,
+                // Platform-wide, chosen in the super admin console (LiveKit:Llm until one is chosen).
+                llm = connection.Llm ?? AgentLanguageModels.DefaultId,
+                tts,
+                voice = AgentVoices.Find(agent.Voice, connection.DefaultVoiceId).VoiceFor(tts),
             },
             generalPrompt = prompt.General,
             startStage = AgentStates.Triage,
@@ -134,7 +137,9 @@ public class VoiceAgentController : ControllerBase
     [VoiceAgentKey]
     public async Task<IActionResult> GetAgentConfigByNumber([FromQuery] string? to)
     {
-        var dialed = PhoneUtil.ToE164(to);
+        // As LiveKit reports it: its own numbers come without the '+', so ToE164 alone refused every
+        // call to them and the agent, with no config, never said a word.
+        var dialed = PhoneUtil.FromNetwork(to);
         if (dialed is null) return BadRequest(new { error = "Give the dialled number in international format." });
 
         // No organization is excluded: every live organization's number is a candidate.

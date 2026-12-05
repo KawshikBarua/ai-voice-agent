@@ -204,9 +204,38 @@ public class ServiceAreaService : IServiceAreaService
 
         // A place was found somewhere in the country. If it is one this business covers, that is
         // the answer and no second lookup is needed.
-        if (outcome.Place is { } found && Classify(found, branches) is { } hit &&
-            hit.Status is ServiceAreaStatus.Covered or ServiceAreaStatus.OutOfRange)
-            return await WithLandmarksAsync(Verdict(spoken, hit.Status, found, hit.Branch, hit.Miles), ct);
+        if (outcome.Place is { } found && Classify(found, branches) is { } hit)
+        {
+            if (hit.Status == ServiceAreaStatus.Covered)
+                return await WithLandmarksAsync(Verdict(spoken, hit.Status, found, hit.Branch, hit.Miles), ct);
+
+            // The nationwide search returns one match, and it is not always the caller's. Street
+            // names repeat inside a city ("Oak Street" on both sides of town) and town names repeat
+            // across a country (Springfield, Franklin, Greenville). Either way the map's one guess
+            // can sit beyond the radius, or in another state, while the caller is inside the area.
+            // Before that guess is read to them as "outside the usual area" — or worse, refused —
+            // the same words are looked up again inside the branches' own patches.
+            //
+            // Only these two cases. A bare street with no town is already searched locally below,
+            // and a town the caller never named is not a refusal they have been given yet.
+            if (hit.Status == ServiceAreaStatus.OutOfRange || SpokenAddress.Mentions(spoken, found.City))
+            {
+                var (near, _) = await SearchNearBranchesAsync(query, branches, MaxLocalRetries, TownRank, ct);
+
+                // One match, and a better answer than the nationwide one: covered beats anything,
+                // and taking the booking pending a call back beats refusing it. Two or more matches
+                // in the area is not a reason to overrule the map — the original verdict stands.
+                if (near.Count == 1 &&
+                    (near[0].Status == ServiceAreaStatus.Covered || hit.Status == ServiceAreaStatus.Outside) &&
+                    await SettleAsync(spoken, near, precision: null, ct) is { } rescued)
+                    return rescued;
+            }
+
+            // Beyond the radius in a town a branch works in, and nothing closer turned up: a real
+            // answer. Booked, and flagged for someone to ring back.
+            if (hit.Status == ServiceAreaStatus.OutOfRange)
+                return await WithLandmarksAsync(Verdict(spoken, hit.Status, found, hit.Branch, hit.Miles), ct);
+        }
 
         // Nothing usable yet. Before anyone is turned away, consider the likeliest reasons: they gave
         // a street and a number and stopped, because they rang a local company and assumed it knew
@@ -410,9 +439,22 @@ public class ServiceAreaService : IServiceAreaService
         // Out of every radius. Still in a city a branch works in? Then it is a customer the
         // business plausibly serves, and the booking is taken pending confirmation, not refused.
         var inCity = measured.FirstOrDefault(x => InCity(x.Branch, place));
-        return inCity.Branch is not null
-            ? (ServiceAreaStatus.OutOfRange, inCity.Branch, inCity.Miles)
-            : (ServiceAreaStatus.Outside, measured[0].Branch, measured[0].Miles);
+        if (inCity.Branch is not null)
+            return (ServiceAreaStatus.OutOfRange, inCity.Branch, inCity.Miles);
+
+        // A street or a town is measured from its middle, but the caller lives somewhere along it.
+        // When its middle is beyond the radius and part of it is inside, the caller may well be in
+        // the area: taken pending a call back, never refused. The door itself (an exact match)
+        // is where the job is, so this never applies to one.
+        if (place.Precision != GeoPrecision.Exact && place.Bounds is { } extent)
+        {
+            var reaching = measured.FirstOrDefault(x => !x.Branch.CoversEntireCity &&
+                Geo.MilesToBounds(x.Branch.Latitude, x.Branch.Longitude, extent) <= x.Branch.CoverageRadiusMiles);
+            if (reaching.Branch is not null)
+                return (ServiceAreaStatus.OutOfRange, reaching.Branch, reaching.Miles);
+        }
+
+        return (ServiceAreaStatus.Outside, measured[0].Branch, measured[0].Miles);
     }
 
     /// <summary>Attaches the landmarks beside a resolved address. Best-effort and never fatal: the

@@ -15,6 +15,11 @@ public class LiveKitConnectionStatus
     public string? ApiKeyPreview { get; set; }
     public bool ApiSecretConfigured { get; set; }
     public string? DefaultVoiceId { get; set; }
+    /// <summary>The language model every tenant's agent answers with.</summary>
+    public string? Llm { get; set; }
+    /// <summary>The speech-to-text and text-to-speech models, from the API's appsettings.</summary>
+    public string? Stt { get; set; }
+    public string? Tts { get; set; }
     public DateTime? ModifiedAt { get; set; }
     /// <summary>"database" or "configuration" — a key resolving from configuration cannot be
     /// rotated from this screen, which is worth saying out loud.</summary>

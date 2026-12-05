@@ -58,6 +58,39 @@ CREATE TABLE RefreshTokens (
 );
 GO
 
+-- Forgotten passwords: one row per reset, never deleted (the reset log). The temporary password and
+-- change token are stored only as hashes.
+-- Status: Pending | Used | Completed | Expired | Superseded | Cancelled | Locked | EmailFailed
+IF OBJECT_ID('PasswordResets') IS NULL
+CREATE TABLE PasswordResets (
+    Id INT IDENTITY PRIMARY KEY,
+    UserId INT NOT NULL REFERENCES Users(Id),
+    OrganizationId INT NOT NULL,
+    TempPasswordHash NVARCHAR(200) NOT NULL,
+    Status NVARCHAR(20) NOT NULL DEFAULT 'Pending',
+    RequestedAt DATETIME2 NOT NULL DEFAULT GETUTCDATE(),
+    RequestedIp NVARCHAR(64) NULL,
+    RequestedUserAgent NVARCHAR(400) NULL,
+    ExpiresAt DATETIME2 NOT NULL,
+    EmailSentAt DATETIME2 NULL,
+    EmailError NVARCHAR(500) NULL,
+    FailedAttempts INT NOT NULL DEFAULT 0,
+    UsedAt DATETIME2 NULL,
+    UsedIp NVARCHAR(64) NULL,
+    ChangeTokenHash NVARCHAR(128) NULL,
+    ChangeTokenExpiresAt DATETIME2 NULL,
+    CompletedAt DATETIME2 NULL,
+    CompletedIp NVARCHAR(64) NULL,
+    ClosedReason NVARCHAR(200) NULL
+);
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name='IX_PasswordResets_User')
+CREATE INDEX IX_PasswordResets_User ON PasswordResets(UserId, Status) INCLUDE (RequestedAt, ExpiresAt);
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name='IX_PasswordResets_ChangeToken')
+CREATE INDEX IX_PasswordResets_ChangeToken ON PasswordResets(ChangeTokenHash) WHERE ChangeTokenHash IS NOT NULL;
+GO
+
 IF OBJECT_ID('Customers') IS NULL
 CREATE TABLE Customers (
     Id INT IDENTITY PRIMARY KEY,

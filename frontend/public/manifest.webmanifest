@@ -6,8 +6,8 @@
   "scope": "/",
   "display": "standalone",
   "orientation": "portrait-primary",
-  "background_color": "#ffffff",
-  "theme_color": "#0097b2",
+  "background_color": "#f3f8f9",
+  "theme_color": "#f3f8f9",
   "icons": [
     { "src": "/logo-mark.png", "sizes": "191x191", "type": "image/png", "purpose": "any" },
     { "src": "/logo-mark.png", "sizes": "191x191", "type": "image/png", "purpose": "maskable" }

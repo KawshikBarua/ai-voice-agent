@@ -71,7 +71,7 @@ public class AppointmentsController : ControllerBase
     public async Task<IActionResult> List([FromQuery] DateTime? from, [FromQuery] DateTime? to,
         [FromQuery] string? status, [FromQuery] int page = 1, [FromQuery] int pageSize = 20) =>
         Ok(ApiResponse<PagedResult<Appointment>>.Ok(
-            await _appointments.ListAsync(_tenant.OrganizationId, from, to, status, page, Math.Clamp(pageSize, 1, 100))));
+            await _appointments.ListAsync(_tenant.OrganizationId, from, to, status, Paging.Page(page), Math.Clamp(pageSize, 1, 100))));
 
     [HttpGet("{id:int}")]
     public async Task<IActionResult> Get(int id)
@@ -89,6 +89,16 @@ public class AppointmentsController : ControllerBase
         appt.OrganizationId = _tenant.OrganizationId;
         if (appt.EndAt <= appt.StartAt)
             return BadRequest(ApiResponse<object>.Fail("EndAt must be after StartAt."));
+
+        // The ids come from the client. Without this check a booking could point at another
+        // business's customer, and reading it back would disclose their details.
+        if (!await _appointments.ReferencesBelongToOrgAsync(
+                appt.OrganizationId, appt.CustomerId, appt.ServiceId, appt.StaffUserId))
+            return NotFound(ApiResponse<object>.Fail("Customer, service or staff member not found."));
+
+        // A new booking always starts here; payment is only recorded through mark-paid.
+        appt.Status = AppointmentStatus.Scheduled;
+        appt.PaymentStatus = "Unpaid";
 
         var (assignment, refusal) = await ResolveStaffAsync(appt.StartAt, appt.EndAt, appt.EmployeeId);
         if (refusal is not null) return Conflict(ApiResponse<object>.Fail(refusal));

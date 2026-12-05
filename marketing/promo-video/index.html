@@ -1,0 +1,961 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>AI Voice Agent – 45 s promo (9:16)</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b1020; color: #cfe3f5; font: 14px "Segoe UI", sans-serif; overflow: hidden; }
+  #wrap { display: flex; height: 100%; align-items: center; justify-content: center; }
+  canvas { height: calc(100vh - 12px); aspect-ratio: 9 / 16; background: #000; box-shadow: 0 0 0 1px #24344d; }
+  #ui { position: fixed; left: 8px; top: 8px; display: flex; flex-direction: column; gap: 6px; width: 190px; }
+  button { font: 600 13px "Segoe UI", sans-serif; padding: 8px 10px; border-radius: 8px; border: 1px solid #2c4a6b; background: #13243b; color: #e6f3ff; cursor: pointer; }
+  button:hover { background: #1b3352; }
+  #status { font-size: 12px; line-height: 1.4; color: #9fc3e6; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c" width="1080" height="1920"></canvas></div>
+<div id="ui">
+  <button id="play">Play with sound</button>
+  <button id="rec">Record MP4</button>
+  <button id="recNoSubs">Record MP4 (no subtitles)</button>
+  <div id="status">Ready. 45 s, 1080×1920.</div>
+</div>
+<script>
+'use strict';
+// ============================================================================================
+//  A 45-second vertical (9:16) ad for an AI voice agent, drawn frame by frame on a canvas.
+//  render(t) is a pure function of time, so any moment can be previewed (?t=12.5) and the
+//  recording is the same animation the preview shows. Sound effects are synthesised with
+//  WebAudio and recorded with the picture. Voiceover and music are added afterwards in CapCut.
+// ============================================================================================
+const W = 1080, H = 1920, DUR = 45;
+const main = document.getElementById('c');
+let ctx = main.getContext('2d');
+const params = new URLSearchParams(location.search);
+const OPT = { subs: params.get('subs') !== '0', brand: params.get('brand') !== '0' };
+const logo = new Image(); logo.src = 'logo-mark.png';
+const buf = document.createElement('canvas'); buf.width = W; buf.height = H;
+
+const C = { navy: '#0E1B3D', ink: '#14233F', teal: '#0097B2', cyan: '#3EC2DC', violet: '#6C5CE7',
+  red: '#E5484D', green: '#1FB06A', yellow: '#FFE066', grey: '#5B6B82' };
+
+// ---------- math ----------
+const clamp = (v, a = 0, b = 1) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, k) => a + (b - a) * k;
+const prog = (t, a, b) => clamp((t - a) / (b - a));
+const eOut = k => 1 - Math.pow(1 - k, 3);
+const eInOut = k => k < .5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;
+const eBack = k => { const c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * Math.pow(k - 1, 3) + c1 * Math.pow(k - 1, 2); };
+const rnd = i => { const x = Math.sin(i * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); };
+const hex = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+const mix = (a, b, k) => { const A = hex(a), B = hex(b); return `rgb(${A.map((v, i) => Math.round(lerp(v, B[i], k))).join(',')})`; };
+const shade = (h, k) => k < 0 ? mix(h, '#000000', -k) : mix(h, '#ffffff', k);
+const blinkAmt = t => ((t % 3.3) < 0.12 ? 0.12 : 1);
+const talkAmt = t => Math.abs(Math.sin(t * 13)) * (0.55 + 0.45 * Math.sin(t * 3.3));
+
+// ---------- drawing helpers ----------
+function at(x, y, s, rot, fn) { ctx.save(); ctx.translate(x, y); if (rot) ctx.rotate(rot); if (s !== 1) ctx.scale(s, s); fn(); ctx.restore(); }
+function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); }
+function fillRR(x, y, w, h, r, fill) { rr(x, y, w, h, r); ctx.fillStyle = fill; ctx.fill(); }
+function circle(x, y, r, fill) { ctx.beginPath(); ctx.arc(x, y, Math.max(0, r), 0, Math.PI * 2); ctx.fillStyle = fill; ctx.fill(); }
+function ell(x, y, rx, ry, fill, rot = 0) { ctx.beginPath(); ctx.ellipse(x, y, Math.max(0, rx), Math.max(0, ry), rot, 0, Math.PI * 2); ctx.fillStyle = fill; ctx.fill(); }
+function shadow(blur, color = 'rgba(15,30,60,.25)', oy = 12) { ctx.shadowBlur = blur; ctx.shadowColor = color; ctx.shadowOffsetY = oy; ctx.shadowOffsetX = 0; }
+function noShadow() { ctx.shadowBlur = 0; ctx.shadowColor = 'transparent'; ctx.shadowOffsetY = 0; }
+function font(size, weight = 800) { ctx.font = `${weight} ${size}px "Segoe UI", system-ui, sans-serif`; }
+function text(str, x, y, size, color, weight = 800, align = 'center') { font(size, weight); ctx.textAlign = align; ctx.textBaseline = 'middle'; ctx.fillStyle = color; ctx.fillText(str, x, y); }
+function emoji(ch, x, y, size) { ctx.font = `${size}px "Segoe UI Emoji"`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillStyle = '#000'; ctx.fillText(ch, x, y + size * 0.06); }
+function wrap(str, maxW) { const out = []; let cur = ''; for (const w of str.split(' ')) { const t = cur ? cur + ' ' + w : w; if (ctx.measureText(t).width > maxW && cur) { out.push(cur); cur = w; } else cur = t; } if (cur) out.push(cur); return out; }
+function bgGrad(c1, c2, diag = false) { const g = diag ? ctx.createLinearGradient(0, 0, W, H) : ctx.createLinearGradient(0, 0, 0, H); g.addColorStop(0, c1); g.addColorStop(1, c2); ctx.fillStyle = g; ctx.fillRect(-200, -200, W + 400, H + 400); }
+function limb(pts, color, width) { ctx.strokeStyle = color; ctx.lineWidth = width; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.beginPath(); ctx.moveTo(...pts[0]); for (const p of pts.slice(1)) ctx.lineTo(...p); ctx.stroke(); }
+function check(x, y, s, color, lw = 0) { ctx.strokeStyle = color; ctx.lineWidth = lw || s * 0.38; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.beginPath(); ctx.moveTo(x - s * 0.9, y); ctx.lineTo(x - s * 0.25, y + s * 0.65); ctx.lineTo(x + s, y - s * 0.75); ctx.stroke(); }
+function star(x, y, r, fill) { ctx.beginPath(); for (let i = 0; i < 10; i++) { const a = -Math.PI / 2 + i * Math.PI / 5, rr2 = i % 2 ? r * 0.45 : r; ctx.lineTo(x + Math.cos(a) * rr2, y + Math.sin(a) * rr2); } ctx.closePath(); ctx.fillStyle = fill; ctx.fill(); }
+function sparkle(x, y, r, alpha, color = '#fff') { if (alpha <= 0) return; ctx.save(); ctx.globalAlpha *= alpha; ctx.fillStyle = color; ctx.beginPath(); ctx.moveTo(x, y - r); ctx.quadraticCurveTo(x, y, x + r, y); ctx.quadraticCurveTo(x, y, x, y + r); ctx.quadraticCurveTo(x, y, x - r, y); ctx.quadraticCurveTo(x, y, x, y - r); ctx.fill(); ctx.restore(); }
+function burst(t, t0, x, y, n, dist, color = '#fff', seed = 0) { const k = prog(t, t0, t0 + 0.7); if (k <= 0 || k >= 1) return; for (let i = 0; i < n; i++) { const a = (i / n) * Math.PI * 2 + rnd(seed + i); const d = dist * eOut(k) * (0.6 + 0.6 * rnd(seed + i + 40)); sparkle(x + Math.cos(a) * d, y + Math.sin(a) * d, 14 + 12 * rnd(seed + i + 7), 1 - k, color); } }
+
+/** A pill of text centred on (cx, cy). bg may be a colour, a function (w, h) => fillStyle, or null. */
+function pill(str, cx, cy, size, fg, bg, o = {}) {
+  const { scale = 1, alpha = 1, rot = 0, pad = 34, weight = 900, glow = true } = o;
+  if (alpha <= 0 || scale <= 0) return;
+  ctx.save(); ctx.globalAlpha *= clamp(alpha); ctx.translate(cx, cy); ctx.rotate(rot); ctx.scale(scale, scale);
+  font(size, weight); const w = ctx.measureText(str).width + pad * 2, h = size * 1.36;
+  if (bg) { if (glow) shadow(26, 'rgba(10,20,50,.30)', 10); ctx.fillStyle = typeof bg === 'function' ? bg(w, h) : bg; rr(-w / 2, -h / 2, w, h, h / 2.4); ctx.fill(); noShadow(); }
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillStyle = fg; ctx.fillText(str, 0, size * 0.05);
+  ctx.restore();
+}
+const brandGrad = (w, h) => { const g = ctx.createLinearGradient(-w / 2, 0, w / 2, 0); g.addColorStop(0, '#0097B2'); g.addColorStop(1, '#6C5CE7'); return g; };
+
+/** A speech bubble with word-wrapped text. tail: 'left' | 'right' | 'down' | null. */
+function bubble(x, y, maxW, str, o = {}) {
+  const { size = 44, fill = '#fff', color = C.ink, tail = 'left', k = 1, chars = Infinity, weight = 700, tailX = null } = o;
+  if (k <= 0) return null;
+  font(size, weight); const lines = wrap(str, maxW - 64); const shown = [];
+  let left = chars; for (const l of lines) { if (left <= 0) break; shown.push(l.slice(0, left)); left -= l.length + 1; }
+  const w = Math.max(...lines.map(l => ctx.measureText(l).width)) + 64, h = lines.length * size * 1.28 + 44;
+  const bx = tail === 'right' ? x - w : tail === 'down' ? x - w / 2 : x;
+  ctx.save(); ctx.globalAlpha *= clamp(k * 2);
+  const s = eBack(clamp(k)); const ox = tail === 'right' ? x : tail === 'down' ? (tailX ?? x) : x, oy = tail === 'down' ? y + h : y + h / 2;
+  ctx.translate(ox, oy); ctx.scale(s, s); ctx.translate(-ox, -oy);
+  shadow(22, 'rgba(10,25,60,.22)', 10); ctx.fillStyle = fill; rr(bx, y, w, h, 34); ctx.fill();
+  ctx.beginPath();
+  if (tail === 'left') { ctx.moveTo(bx + 18, y + h - 30); ctx.lineTo(bx - 20, y + h + 8); ctx.lineTo(bx + 56, y + h - 6); }
+  else if (tail === 'right') { ctx.moveTo(bx + w - 18, y + h - 30); ctx.lineTo(bx + w + 20, y + h + 8); ctx.lineTo(bx + w - 56, y + h - 6); }
+  else if (tail === 'down') { const tx = tailX ?? x; ctx.moveTo(tx - 30, y + h - 4); ctx.lineTo(tx + 10, y + h + 46); ctx.lineTo(tx + 34, y + h - 4); }
+  ctx.fill(); noShadow();
+  ctx.fillStyle = color; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  shown.forEach((l, i) => ctx.fillText(l, bx + 32, y + 22 + size * 0.64 + i * size * 1.28));
+  ctx.restore();
+  return { x: bx, y, w, h };
+}
+
+// ============================================================================================
+//  Characters
+// ============================================================================================
+const OWNER = { skin: '#F4C7A1', hair: '#5A3622', hairStyle: 'swoop', top: '#2D3A5A', topDark: '#212B45', shirt: '#FFFFFF', tie: '#0097B2' };
+const CUST1 = { skin: '#C98B62', hair: '#2B1B14', hairStyle: 'bob', top: '#E0567A', topDark: '#C2416A' };
+const CUST2 = { skin: '#F2D0B0', hair: '#C7852F', hairStyle: 'short', top: '#3E8E5E', topDark: '#2E7049' };
+
+// Shoulder → elbow → hand, in the person's own coordinates (head centre at 0, -172).
+const POSES = {
+  write:   { L: [[-128, -30], [-196, 92], [-92, 206]], R: [[128, -30], [190, 96], [96, 210]] },
+  phoneL:  { L: [[-128, -30], [-205, 40], [-100, -126]], R: [[128, -30], [190, 96], [96, 210]] },
+  twoPh:   { L: [[-128, -30], [-208, 44], [-100, -126]], R: [[128, -30], [208, 44], [100, -126]] },
+  phoneR:  { L: [[-128, -30], [-176, 130], [-130, 260]], R: [[128, -30], [205, 40], [100, -126]] },
+  relaxed: { L: [[-128, -30], [-222, -150], [-74, -236]], R: [[128, -30], [222, -150], [74, -236]], behind: true },
+  typing:  { L: [[-128, -30], [-178, 118], [-72, 214]], R: [[128, -30], [178, 118], [72, 214]] },
+};
+
+function person(p, o) {
+  const { x, y, s, mood = 'neutral', pose = 'write', t = 0, part = 'body', look = 0, prop = null, rot = 0 } = o;
+  const P = POSES[pose];
+  at(x, y, s, rot, () => {
+    const deskArm = side => !P.behind && P[side][2][1] > 100;
+    if (part === 'desk') { for (const side of ['L', 'R']) if (deskArm(side)) arm(p, P[side], null, side); return; }
+    if (p.hairStyle === 'bob') hairBack(p);
+    if (P.behind) { arm(p, P.L, null, 'L'); arm(p, P.R, null, 'R'); }
+    torso(p);
+    head(p, mood, t, look);
+    for (const side of ['L', 'R']) if (!P.behind && !deskArm(side)) arm(p, P[side], prop, side);
+    if (mood === 'stressed' && o.spikes) spikes(t);
+    if (mood === 'angry') steam(t);
+  });
+}
+
+function torso(p) {
+  ctx.beginPath();
+  ctx.moveTo(-150, -10); ctx.quadraticCurveTo(-148, -62, -92, -66); ctx.lineTo(92, -66); ctx.quadraticCurveTo(148, -62, 150, -10);
+  ctx.lineTo(178, 620); ctx.lineTo(-178, 620); ctx.closePath(); ctx.fillStyle = p.top; ctx.fill();
+  if (p.shirt) {
+    ctx.beginPath(); ctx.moveTo(-48, -66); ctx.lineTo(48, -66); ctx.lineTo(0, 74); ctx.closePath(); ctx.fillStyle = p.shirt; ctx.fill();
+    ctx.fillStyle = '#E3E8F1';
+    ctx.beginPath(); ctx.moveTo(-48, -66); ctx.lineTo(-6, -40); ctx.lineTo(-32, -20); ctx.closePath(); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(48, -66); ctx.lineTo(6, -40); ctx.lineTo(32, -20); ctx.closePath(); ctx.fill();
+    if (p.tie) {
+      ctx.fillStyle = p.tie;
+      ctx.beginPath(); ctx.moveTo(-13, -46); ctx.lineTo(13, -46); ctx.lineTo(8, -28); ctx.lineTo(-8, -28); ctx.closePath(); ctx.fill();
+      ctx.beginPath(); ctx.moveTo(-8, -28); ctx.lineTo(8, -28); ctx.lineTo(17, 58); ctx.lineTo(0, 78); ctx.lineTo(-17, 58); ctx.closePath(); ctx.fill();
+    }
+    ctx.fillStyle = p.topDark;
+    ctx.beginPath(); ctx.moveTo(-48, -66); ctx.lineTo(0, 74); ctx.lineTo(-24, 80); ctx.lineTo(-80, -22); ctx.lineTo(-70, -66); ctx.closePath(); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(48, -66); ctx.lineTo(0, 74); ctx.lineTo(24, 80); ctx.lineTo(80, -22); ctx.lineTo(70, -66); ctx.closePath(); ctx.fill();
+  } else {
+    ctx.beginPath(); ctx.ellipse(0, -64, 44, 20, 0, 0, Math.PI); ctx.fillStyle = p.topDark; ctx.fill();
+  }
+}
+
+function head(p, mood, t, look) {
+  ctx.fillStyle = shade(p.skin, -0.1); ctx.fillRect(-30, -104, 60, 48);
+  ell(-80, -166, 15, 24, p.skin); ell(80, -166, 15, 24, p.skin);
+  ell(-80, -166, 7, 12, 'rgba(120,60,40,.12)'); ell(80, -166, 7, 12, 'rgba(120,60,40,.12)');
+  ell(0, -172, 80, 94, p.skin);
+  hairFront(p);
+  face(p, mood, t, look);
+}
+
+function hairBack(p) {
+  ctx.fillStyle = p.hair; ctx.beginPath();
+  ctx.moveTo(-100, -168); ctx.bezierCurveTo(-116, -336, 116, -336, 100, -168);
+  ctx.lineTo(108, -90); ctx.quadraticCurveTo(0, -74, -108, -90); ctx.closePath(); ctx.fill();
+}
+
+function hairFront(p) {
+  ctx.fillStyle = p.hair; ctx.beginPath();
+  if (p.hairStyle === 'swoop') {
+    ctx.moveTo(-86, -146);
+    ctx.bezierCurveTo(-106, -238, -30, -292, 32, -272);
+    ctx.bezierCurveTo(92, -258, 108, -206, 86, -148);
+    ctx.bezierCurveTo(80, -186, 60, -212, 24, -216);
+    ctx.bezierCurveTo(-4, -220, -32, -206, -52, -186);
+    ctx.bezierCurveTo(-64, -200, -78, -180, -86, -146);
+  } else if (p.hairStyle === 'short') {
+    ctx.moveTo(-86, -150); ctx.bezierCurveTo(-104, -318, 104, -330, 86, -150); ctx.bezierCurveTo(76, -196, 40, -212, 0, -210); ctx.bezierCurveTo(-40, -212, -76, -196, -86, -150);
+  } else {
+    ctx.moveTo(-90, -146); ctx.bezierCurveTo(-104, -322, 104, -334, 90, -146); ctx.bezierCurveTo(66, -198, 22, -216, -8, -202); ctx.bezierCurveTo(-42, -188, -72, -176, -90, -146);
+  }
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,.16)'; ctx.lineWidth = 8; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(-36, -252); ctx.quadraticCurveTo(4, -270, 44, -254); ctx.stroke();
+}
+
+function face(p, mood, t, look) {
+  const ink = '#2A1E1A', bl = blinkAmt(t + p.skin.length);
+  ctx.strokeStyle = shade(p.hair, -0.25); ctx.lineWidth = 9; ctx.lineCap = 'round';
+  const brows = {
+    stressed: [[-52, -192, -14, -206], [14, -206, 52, -192]],
+    angry: [[-52, -210, -14, -192], [14, -192, 52, -210]],
+    bored: [[-50, -200, -14, -201], [14, -201, 50, -200]],
+  }[mood] || [[-50, -203, -16, -209], [16, -209, 50, -203]];
+  for (const [a, b, c, d] of brows) { ctx.beginPath(); ctx.moveTo(a, b); ctx.lineTo(c, d); ctx.stroke(); }
+  if (mood === 'happy') {
+    ctx.strokeStyle = ink; ctx.lineWidth = 8;
+    for (const ex of [-30, 30]) { ctx.beginPath(); ctx.arc(ex, -162, 14, Math.PI * 1.15, Math.PI * 1.85); ctx.stroke(); }
+  } else {
+    for (const ex of [-30, 30]) {
+      ell(ex, -168, 15, 14 * bl, '#fff'); ell(ex + look, -167, 8, 9 * bl, ink);
+      if (mood === 'bored') { ctx.fillStyle = p.skin; ctx.fillRect(ex - 18, -186, 36, 17); }
+    }
+  }
+  ctx.strokeStyle = shade(p.skin, -0.22); ctx.lineWidth = 6;
+  ctx.beginPath(); ctx.moveTo(-3, -150); ctx.quadraticCurveTo(8, -137, -2, -132); ctx.stroke();
+  ctx.strokeStyle = '#7A3A34'; ctx.lineWidth = 8;
+  if (mood === 'stressed') { ctx.beginPath(); ctx.moveTo(-24, -106); ctx.quadraticCurveTo(-12, -116, 0, -108); ctx.quadraticCurveTo(12, -100, 24, -110); ctx.stroke(); }
+  else if (mood === 'angry') { ell(0, -108, 24, 15 + 3 * Math.sin(t * 22), '#6B1F1F'); ell(0, -117, 15, 5, '#fff'); }
+  else if (mood === 'happy') {
+    ctx.beginPath(); ctx.moveTo(-32, -124); ctx.quadraticCurveTo(0, -80, 32, -124); ctx.closePath(); ctx.fillStyle = '#7A2C2C'; ctx.fill();
+    ctx.save(); ctx.clip(); ctx.fillStyle = '#fff'; ctx.fillRect(-34, -128, 68, 13); ctx.restore();
+    ell(-52, -136, 15, 9, 'rgba(240,110,110,.35)'); ell(52, -136, 15, 9, 'rgba(240,110,110,.35)');
+  }
+  else if (mood === 'bored') { ctx.beginPath(); ctx.moveTo(-18, -110); ctx.lineTo(18, -114); ctx.stroke(); }
+  else { ctx.beginPath(); ctx.moveTo(-24, -118); ctx.quadraticCurveTo(0, -100, 24, -118); ctx.stroke(); }
+  if (mood === 'stressed') { const k = (t * 0.9) % 1; drop(70, -214 + k * 44, 1 - k * 0.4); drop(-74, -226 + ((t * 0.7 + 0.5) % 1) * 40, 0.8); }
+}
+
+function drop(x, y, s) { at(x, y, s, 0, () => { ctx.beginPath(); ctx.moveTo(0, -20); ctx.quadraticCurveTo(14, 0, 10, 8); ctx.arc(0, 8, 10, 0, Math.PI); ctx.quadraticCurveTo(-14, 0, 0, -20); ctx.fillStyle = '#8FD3F7'; ctx.fill(); }); }
+
+function spikes(t) {
+  const n = 7;
+  for (let i = 0; i < n; i++) {
+    const a = -Math.PI * 0.92 + i * (Math.PI * 0.84 / (n - 1)) + Math.sin(t * 9 + i) * 0.03;
+    const r0 = 128 + 8 * Math.sin(t * 14 + i * 2), r1 = r0 + 46;
+    const cx = 0, cy = -172, nx = -Math.sin(a), ny = Math.cos(a);
+    ctx.beginPath(); ctx.moveTo(cx + Math.cos(a) * r1, cy + Math.sin(a) * r1);
+    ctx.lineTo(cx + Math.cos(a) * r0 + nx * 7, cy + Math.sin(a) * r0 + ny * 7); ctx.lineTo(cx + Math.cos(a) * r0 - nx * 7, cy + Math.sin(a) * r0 - ny * 7);
+    ctx.closePath(); ctx.fillStyle = '#1F2430'; ctx.fill();
+  }
+}
+
+function steam(t) {
+  for (let i = 0; i < 4; i++) {
+    const k = (t * 1.3 + i * 0.25) % 1, side = i % 2 ? 1 : -1;
+    circle(side * (96 + k * 40), -250 - k * 110, 18 + k * 22, `rgba(255,255,255,${0.75 * (1 - k)})`);
+  }
+}
+
+function arm(p, pts, prop, side) {
+  limb(pts, p.top, 52);
+  const [ex, ey] = pts[1], [hx, hy] = pts[2]; const L = Math.hypot(hx - ex, hy - ey), ux = (hx - ex) / L, uy = (hy - ey) / L;
+  if (p.shirt) { ctx.strokeStyle = p.shirt; ctx.lineWidth = 44; ctx.lineCap = 'butt'; ctx.beginPath(); ctx.moveTo(hx - ux * 36, hy - uy * 36); ctx.lineTo(hx - ux * 22, hy - uy * 22); ctx.stroke(); }
+  if (prop) drawProp(prop, hx, hy, side);
+  circle(hx, hy, 25, p.skin);
+  ctx.strokeStyle = shade(p.skin, -0.15); ctx.lineWidth = 4; ctx.beginPath(); ctx.arc(hx, hy, 14, 0.3, 1.6); ctx.stroke();
+}
+
+function drawProp(kind, hx, hy, side) {
+  const m = side === 'L' ? 1 : -1;
+  if (kind === 'handset') {
+    const ex = hx + 8 * m, ey = hy - 58, mx = hx + 56 * m, my = hy + 34;
+    coil(mx, my + 18, mx + 30 * m, my + 300);
+    ctx.strokeStyle = '#2B303B'; ctx.lineWidth = 26; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(ex, ey); ctx.quadraticCurveTo(hx - 24 * m, hy, mx, my); ctx.stroke();
+    ell(ex, ey, 20, 28, '#2B303B', -0.5 * m); ell(mx, my, 20, 26, '#2B303B', 0.9 * m);
+  } else if (kind === 'smart') {
+    at(hx + 6 * m, hy - 44, 1, -0.22 * m, () => { fillRR(-31, -64, 62, 128, 14, '#1B2030'); fillRR(-25, -56, 50, 112, 10, '#3C4A6B'); });
+  }
+}
+
+function coil(x1, y1, x2, y2) {
+  ctx.strokeStyle = '#2B303B'; ctx.lineWidth = 5; ctx.beginPath();
+  const n = 60, dx = x2 - x1, dy = y2 - y1, L = Math.hypot(dx, dy), nx = -dy / L, ny = dx / L;
+  for (let i = 0; i <= n; i++) { const k = i / n, w = Math.sin(k * Math.PI * 26) * 9; ctx.lineTo(x1 + dx * k + nx * w, y1 + dy * k + ny * w); }
+  ctx.stroke();
+}
+
+/** The AI voice agent: a friendly glowing character with a headset. Head centre at (0, 0). */
+function drawAgent(t, o = {}) {
+  const talk = o.talk || 0, wave = o.wave || 0, glow = o.glow ?? 1;
+  const bob = Math.sin(t * 2.4) * 10;
+  ell(0, 335, 120 - bob * 1.5, 22, 'rgba(20,40,90,.16)');
+  ctx.save(); ctx.translate(0, bob);
+  const pulse = 0.88 + 0.12 * Math.sin(t * 3);
+  const g = ctx.createRadialGradient(0, 60, 30, 0, 60, 350 * pulse);
+  g.addColorStop(0, `rgba(110,225,255,${0.55 * glow})`); g.addColorStop(0.6, `rgba(110,170,255,${0.18 * glow})`); g.addColorStop(1, 'rgba(110,170,255,0)');
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(0, 60, 350 * pulse, 0, Math.PI * 2); ctx.fill();
+  const armAt = (x, y, a) => at(x, y, 1, a, () => { fillRR(-22, -96, 44, 104, 22, '#5C7CF2'); circle(0, -98, 28, '#86DEFF'); });
+  armAt(-112, 172, Math.PI + 0.38);
+  armAt(112, 172, lerp(Math.PI - 0.38, 0.5 + 0.32 * Math.sin(t * 12), wave));
+  const bg = ctx.createLinearGradient(0, 130, 0, 300); bg.addColorStop(0, '#62D9F2'); bg.addColorStop(1, '#5D62EE');
+  ctx.beginPath(); ctx.moveTo(-108, 132); ctx.bezierCurveTo(-142, 236, -82, 302, 0, 302); ctx.bezierCurveTo(82, 302, 142, 236, 108, 132); ctx.closePath(); ctx.fillStyle = bg; ctx.fill();
+  circle(0, 222, 22, `rgba(225,255,255,${0.65 + 0.3 * Math.sin(t * 4)})`); circle(0, 222, 12, '#fff');
+  const hg = ctx.createLinearGradient(-150, -150, 150, 150); hg.addColorStop(0, '#8CF1FF'); hg.addColorStop(1, '#5A6BFF');
+  shadow(30, 'rgba(60,90,200,.35)', 14); fillRR(-150, -140, 300, 280, 125, hg); noShadow();
+  ell(-68, -92, 52, 20, 'rgba(255,255,255,.38)', -0.45);
+  fillRR(-112, -62, 224, 150, 62, '#14204A');
+  ctx.save(); rr(-112, -62, 224, 150, 62); ctx.clip(); ctx.fillStyle = 'rgba(255,255,255,.07)'; ctx.beginPath(); ctx.moveTo(-60, -62); ctx.lineTo(10, -62); ctx.lineTo(-60, 88); ctx.lineTo(-130, 88); ctx.fill(); ctx.restore();
+  const bl = blinkAmt(t + 1.3);
+  shadow(26, '#5CF2FF', 0); ell(-46, -2, 20, 30 * bl, '#86F7FF'); ell(46, -2, 20, 30 * bl, '#86F7FF'); noShadow();
+  ell(-40, -12, 6, 8 * bl, 'rgba(255,255,255,.8)'); ell(52, -12, 6, 8 * bl, 'rgba(255,255,255,.8)');
+  ell(-82, 42, 14, 8, 'rgba(255,140,200,.55)'); ell(82, 42, 14, 8, 'rgba(255,140,200,.55)');
+  if (talk > 0.05) { ell(0, 52, 22, 5 + talk * 15, '#86F7FF'); }
+  else { ctx.strokeStyle = '#86F7FF'; ctx.lineWidth = 9; ctx.lineCap = 'round'; ctx.beginPath(); ctx.moveTo(-30, 44); ctx.quadraticCurveTo(0, 66, 30, 44); ctx.stroke(); }
+  ctx.strokeStyle = '#22284A'; ctx.lineWidth = 22; ctx.lineCap = 'round'; ctx.beginPath(); ctx.arc(0, -8, 176, Math.PI * 1.08, Math.PI * 1.92); ctx.stroke();
+  fillRR(-190, -44, 48, 112, 22, '#22284A'); fillRR(142, -44, 48, 112, 22, '#22284A');
+  fillRR(-181, -28, 30, 80, 14, C.teal); fillRR(151, -28, 30, 80, 14, C.teal);
+  ctx.strokeStyle = '#22284A'; ctx.lineWidth = 12; ctx.beginPath(); ctx.moveTo(-172, 60); ctx.quadraticCurveTo(-150, 128, -66, 112); ctx.stroke();
+  if (talk > 0) shadow(20, '#5CF2FF', 0);
+  ell(-58, 112, 17, 13, talk > 0 ? '#86F7FF' : '#3A4170'); noShadow();
+  if (talk > 0) for (let i = 0; i < 3; i++) {
+    const ph = (t * 1.7 + i / 3) % 1; ctx.strokeStyle = `rgba(134,247,255,${(1 - ph) * 0.9})`; ctx.lineWidth = 6;
+    ctx.beginPath(); ctx.arc(-58, 112, 26 + ph * 80, Math.PI * 0.62, Math.PI * 1.05); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function agentBadge(x, y, r) {
+  at(x, y, r / 150, 0, () => {
+    const hg = ctx.createLinearGradient(-150, -150, 150, 150); hg.addColorStop(0, '#8CF1FF'); hg.addColorStop(1, '#5A6BFF');
+    circle(0, 0, 150, hg); fillRR(-104, -60, 208, 130, 56, '#14204A');
+    ell(-42, 0, 20, 28, '#86F7FF'); ell(42, 0, 20, 28, '#86F7FF');
+    ctx.strokeStyle = '#86F7FF'; ctx.lineWidth = 10; ctx.lineCap = 'round'; ctx.beginPath(); ctx.moveTo(-26, 40); ctx.quadraticCurveTo(0, 58, 26, 40); ctx.stroke();
+  });
+}
+
+/** A small round face for chat avatars. */
+function avatar(p, x, y, r, mood = 'happy') {
+  ctx.save(); ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fillStyle = '#E9EEF7'; ctx.fill(); ctx.clip();
+  person(p, { x, y: y + r * 1.32, s: r / 118, mood, pose: 'write', part: 'body', t: 0 });
+  ctx.restore();
+}
+
+// ============================================================================================
+//  Props
+// ============================================================================================
+function desk(y, top, front) {
+  fillRR(-60, y, W + 120, 130, 22, top); ctx.fillStyle = front; ctx.fillRect(-60, y + 112, W + 120, H);
+  ctx.fillStyle = 'rgba(255,255,255,.22)'; ctx.fillRect(-60, y + 6, W + 120, 7);
+  ctx.fillStyle = 'rgba(0,0,0,.08)'; ctx.fillRect(-60, y + 112, W + 120, 16);
+  // Drawer fronts, so the lower part of the frame reads as a desk rather than an empty block.
+  for (const x of [60, 600]) { fillRR(x, y + 170, 420, 150, 16, 'rgba(255,255,255,.10)'); fillRR(x + 170, y + 236, 80, 14, 7, 'rgba(0,0,0,.16)'); }
+}
+
+function deskPhone(x, y, s, t, ringing, color = '#3B4150') {
+  const shakeA = ringing ? Math.sin(t * 70) * 0.07 : 0;
+  at(x, y, s, shakeA, () => {
+    ell(0, 44, 110, 14, 'rgba(0,0,0,.15)');
+    ctx.beginPath(); ctx.moveTo(-98, 42); ctx.lineTo(98, 42); ctx.lineTo(76, -30); ctx.lineTo(-76, -30); ctx.closePath(); ctx.fillStyle = color; ctx.fill();
+    fillRR(-72, -40, 144, 22, 10, shade(color, 0.15));
+    for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) fillRR(-38 + c * 26, -14 + r * 17, 18, 11, 4, '#C9CED8');
+    ctx.strokeStyle = shade(color, -0.2); ctx.lineWidth = 26; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(-80, -54); ctx.quadraticCurveTo(0, -84, 80, -54); ctx.stroke();
+    ell(-80, -50, 28, 18, shade(color, -0.2)); ell(80, -50, 28, 18, shade(color, -0.2));
+  });
+  if (ringing) ringArcs(x, y - 30 * s, s, t);
+}
+
+function ringArcs(x, y, s, t) {
+  for (let i = 0; i < 3; i++) {
+    const a = 0.55 + 0.45 * Math.sin(t * 18 - i);
+    ctx.strokeStyle = `rgba(229,72,77,${a})`; ctx.lineWidth = 8 * s; ctx.lineCap = 'round';
+    for (const m of [-1, 1]) { ctx.beginPath(); ctx.arc(x, y, (120 + i * 26) * s, m > 0 ? -0.5 : Math.PI - 0.5, m > 0 ? 0.5 : Math.PI + 0.5); ctx.stroke(); }
+  }
+}
+
+function papers(x, y, s, seed = 0) {
+  at(x, y, s, 0, () => {
+    for (let i = 0; i < 6; i++) at((rnd(seed + i) - 0.5) * 16, -i * 11, 1, (rnd(seed + i + 3) - 0.5) * 0.08, () => { fillRR(-78, -6, 156, 12, 3, i % 2 ? '#F6F7F2' : '#E9ECE4'); });
+    fillRR(-62, -96, 124, 36, 4, '#F2D27A'); text('URGENT', 0, -78, 22, '#8A5A00', 900);
+  });
+}
+
+function flyingSheet(x, y, rot, s) {
+  at(x, y, s, rot, () => {
+    shadow(10, 'rgba(0,0,0,.18)', 6); fillRR(-60, -76, 120, 152, 6, '#FBFBF7'); noShadow();
+    ctx.strokeStyle = '#C9CED8'; ctx.lineWidth = 5; for (let j = 0; j < 5; j++) { ctx.beginPath(); ctx.moveTo(-40, -46 + j * 22); ctx.lineTo(j === 4 ? 10 : 40, -46 + j * 22); ctx.stroke(); }
+  });
+}
+
+function wallClock(x, y, r, spin) {
+  shadow(12, 'rgba(0,0,0,.18)', 6); circle(x, y, r, '#F7F8FA'); noShadow();
+  ctx.strokeStyle = '#3B4150'; ctx.lineWidth = 8; ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.stroke();
+  for (let i = 0; i < 12; i++) { const a = i * Math.PI / 6; circle(x + Math.cos(a) * r * 0.78, y + Math.sin(a) * r * 0.78, 4, '#3B4150'); }
+  limb([[x, y], [x + Math.cos(spin / 12) * r * 0.45, y + Math.sin(spin / 12) * r * 0.45]], '#3B4150', 9);
+  limb([[x, y], [x + Math.cos(spin) * r * 0.7, y + Math.sin(spin) * r * 0.7]], C.red, 6);
+  circle(x, y, 8, '#3B4150');
+}
+
+function ghost(x, y, s, a) {
+  at(x, y, s, 0, () => {
+    ctx.globalAlpha *= a; ctx.beginPath(); ctx.moveTo(-70, 0); ctx.arc(0, 0, 70, Math.PI, 0); ctx.lineTo(70, 120);
+    for (let i = 0; i < 4; i++) ctx.quadraticCurveTo(70 - (i + 0.5) * 35, i % 2 ? 145 : 98, 70 - (i + 1) * 35, 120);
+    ctx.closePath(); ctx.fillStyle = '#EEF3FA'; ctx.fill();
+    ell(-24, -6, 9, 14, 'rgba(60,80,110,.8)'); ell(24, -6, 9, 14, 'rgba(60,80,110,.8)'); ell(0, 36, 10, 14, 'rgba(60,80,110,.55)');
+  });
+}
+function ghosts(t, alpha, n = 8) {
+  for (let i = 0; i < n; i++) {
+    const span = H + 400, y = ((rnd(i + 9) * span - t * 45 * (0.6 + rnd(i + 3))) % span + span) % span - 200;
+    ghost(rnd(i) * W + Math.sin(t * 0.9 + i) * 30, y, 0.8 + rnd(i + 5), alpha);
+  }
+}
+
+/** An arm reaching in from outside the frame, holding a phone handset out. */
+function reach(from, to, k, skin, t, i) {
+  const px = lerp(from[0], to[0], k) + Math.sin(t * 31 + i) * 5, py = lerp(from[1], to[1], k) + Math.cos(t * 27 + i) * 5;
+  const dx = px - from[0], dy = py - from[1], L = Math.hypot(dx, dy) || 1, ux = dx / L, uy = dy / L, nx = -uy, ny = ux;
+  ctx.lineCap = 'butt';
+  ctx.strokeStyle = '#23283A'; ctx.lineWidth = 78; ctx.beginPath(); ctx.moveTo(from[0] - ux * 300, from[1] - uy * 300); ctx.lineTo(px - ux * 44, py - uy * 44); ctx.stroke();
+  ctx.strokeStyle = '#F4F6FA'; ctx.lineWidth = 70; ctx.beginPath(); ctx.moveTo(px - ux * 56, py - uy * 56); ctx.lineTo(px - ux * 36, py - uy * 36); ctx.stroke();
+  const e1 = [px + nx * 74 + ux * 14, py + ny * 74 + uy * 14], e2 = [px - nx * 74 + ux * 14, py - ny * 74 + uy * 14];
+  ctx.strokeStyle = '#3A3F4B'; ctx.lineWidth = 30; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(...e1); ctx.quadraticCurveTo(px + ux * 40, py + uy * 40, ...e2); ctx.stroke();
+  const ang = Math.atan2(ny, nx); ell(...e1, 30, 22, '#3A3F4B', ang); ell(...e2, 30, 22, '#3A3F4B', ang);
+  circle(px, py, 36, skin);
+  for (let f = 0; f < 3; f++) circle(px + ux * 22 + nx * (f - 1) * 22, py + uy * 22 + ny * (f - 1) * 22, 14, skin);
+  const a = 0.5 + 0.5 * Math.sin(t * 20 + i * 2);
+  ctx.strokeStyle = `rgba(229,72,77,${a})`; ctx.lineWidth = 7;
+  for (let j = 0; j < 2; j++) { ctx.beginPath(); ctx.arc(e1[0], e1[1], 48 + j * 20, ang - 0.6, ang + 0.6); ctx.stroke(); }
+}
+
+/** A smartphone; screen(w, h) draws its screen in screen coordinates. */
+function smartphone(x, y, w, h, rot, screen) {
+  at(x, y, 1, rot, () => {
+    shadow(40, 'rgba(0,10,30,.35)', 20); fillRR(-w / 2, -h / 2, w, h, w * 0.15, '#161B28'); noShadow();
+    const m = w * 0.045; ctx.save(); rr(-w / 2 + m, -h / 2 + m, w - 2 * m, h - 2 * m, w * 0.12); ctx.clip();
+    ctx.translate(-w / 2 + m, -h / 2 + m); screen(w - 2 * m, h - 2 * m); ctx.restore();
+    fillRR(-w * 0.15, -h / 2 + m + 10, w * 0.3, w * 0.065, 12, '#161B28');
+  });
+}
+
+function card(x, y, w, h, o = {}) {
+  const { fill = '#fff', r = 30, k = 1 } = o; if (k <= 0) return;
+  shadow(26, 'rgba(10,25,60,.2)', 12); fillRR(x, y, w, h, r, fill); noShadow();
+}
+
+function softBlobs(t, list) { for (const [c, x, y, r] of list) circle(x + Math.sin(t * 0.6 + x) * 30, y + Math.cos(t * 0.5 + y) * 30, r, c); }
+
+function plant(x, y, s) {
+  at(x, y, s, 0, () => {
+    const leaf = (a, l, c) => at(0, -70, 1, a, () => { ctx.beginPath(); ctx.moveTo(0, 0); ctx.quadraticCurveTo(36, -l * 0.5, 0, -l); ctx.quadraticCurveTo(-36, -l * 0.5, 0, 0); ctx.fillStyle = c; ctx.fill(); });
+    leaf(-0.7, 150, '#3BAA6E'); leaf(0.7, 150, '#3BAA6E'); leaf(-0.3, 190, '#4CC27F'); leaf(0.3, 180, '#4CC27F'); leaf(0, 210, '#2F9A60');
+    ctx.beginPath(); ctx.moveTo(-60, -80); ctx.lineTo(60, -80); ctx.lineTo(46, 40); ctx.lineTo(-46, 40); ctx.closePath(); ctx.fillStyle = '#6C5CE7'; ctx.fill();
+    fillRR(-66, -92, 132, 22, 8, '#7D6EF0');
+  });
+}
+
+function windowFrame(x, y, w, h, sky = '#D7F2FF') {
+  fillRR(x, y, w, h, 18, '#FFFFFF'); fillRR(x + 14, y + 14, w - 28, h - 28, 10, sky);
+  ctx.fillStyle = '#FFFFFF'; ctx.fillRect(x + w / 2 - 6, y, 12, h); ctx.fillRect(x, y + h / 2 - 6, w, 12);
+  ell(x + w * 0.3, y + h * 0.28, 60, 24, 'rgba(255,255,255,.9)'); ell(x + w * 0.38, y + h * 0.24, 44, 26, 'rgba(255,255,255,.9)');
+}
+
+// ============================================================================================
+//  Scene 1 (0–10 s): the frustration of answering every call by hand
+// ============================================================================================
+function ringOn(t, ranges) { return ranges.some(([a, b]) => t >= a && t < b); }
+
+function s1Desk(t) {
+  bgGrad('#A3B3C6', '#7E8EA4'); ghosts(t, 0.24);
+  const z = lerp(1, 1.08, eInOut(prog(t, 0, 3.7))), sh = 2 + 6 * prog(t, 0, 3.7);
+  ctx.save(); ctx.translate(W / 2 + Math.sin(t * 37) * sh, 980 + Math.cos(t * 29) * sh); ctx.scale(z, z); ctx.translate(-W / 2, -980);
+  wallClock(880, 700, 62, t * 7);
+  const P = { x: 540, y: 1080, s: 1.3, mood: 'stressed', pose: 'phoneL', t, look: Math.sin(t * 3) * 4, prop: 'handset', spikes: true };
+  person(OWNER, { ...P, part: 'body' });
+  desk(P.y + 140 * P.s, '#B89F86', '#977F69');
+  person(OWNER, { ...P, part: 'desk' });
+  papers(318, 1338, 1.05, 1); papers(770, 1342, 0.9, 5);
+  deskPhone(150, 1330, 1.0, t, ringOn(t, [[0.15, 1.15], [2.1, 3.1]]));
+  deskPhone(930, 1326, 0.95, t, ringOn(t, [[0.6, 1.6], [2.6, 3.6]]), '#4A3F5C');
+  ctx.restore();
+  const arms = [
+    { from: [-160, 600], to: [250, 790], t0: 0.3, skin: '#8D5A3B' }, { from: [1240, 560], to: [830, 770], t0: 0.7, skin: '#F2C6A0' },
+    { from: [-170, 1080], to: [150, 990], t0: 1.2, skin: '#D9A27C' }, { from: [1250, 1100], to: [930, 980], t0: 1.6, skin: '#6E4630' },
+    { from: [320, -180], to: [370, 560], t0: 2.1, skin: '#F6D3B5' }, { from: [800, -180], to: [710, 540], t0: 2.5, skin: '#B97A56' },
+  ];
+  arms.forEach((a, i) => { const k = eOut(prog(t, a.t0, a.t0 + 0.45)); if (k > 0) reach(a.from, a.to, k, a.skin, t, i); });
+  const msgs = [[0.8, 120, 300, 'Hello?', 'left'], [1.4, 960, 380, 'Anyone there?', 'right'], [2.0, 110, 470, 'Call me back!', 'left'], [2.7, 970, 260, 'Still waiting…', 'right']];
+  for (const [t0, x, y, s, tail] of msgs) bubble(x, y, 520, s, { k: prog(t, t0, t0 + 0.25), size: 40, tail });
+}
+
+function s1Hold(t) {
+  bgGrad('#A9B5C5', '#8592A7'); ghosts(t, 0.18, 5);
+  person(CUST1, { x: 540, y: 1200, s: 1.4, mood: 'bored', pose: 'phoneR', t, prop: 'smart', look: -5 });
+  const secs = Math.floor(252 + (t - 3.7) * 48), mm = String(Math.floor(secs / 60)).padStart(2, '0'), ss = String(secs % 60).padStart(2, '0');
+  const k = eBack(prog(t, 3.75, 4.05));
+  at(W / 2, 430, k, 0, () => {
+    card(-330, -150, 660, 300, { r: 46 });
+    emoji('⏳', -200, -40, 90); text('On hold', 40, -62, 70, C.ink, 900); text(`${mm}:${ss}`, 40, 22, 74, C.red, 800);
+    text('Your call is important to us…', 0, 104, 34, C.grey, 600);
+  });
+  for (let i = 0; i < 5; i++) { const ph = (t * 0.8 + i / 5) % 1; text(i % 2 ? '♪' : '♫', 760 + Math.sin(i * 2 + t * 2) * 60, 900 - ph * 260, 64, `rgba(255,255,255,${1 - ph})`, 700); }
+}
+
+function s1Missed(t) {
+  bgGrad('#5D6B80', '#3B475A');
+  const buzz = t < 5.5 ? Math.sin(t * 80) * 0.035 : 0;
+  smartphone(540, 1030, 480, 900, buzz, (w, h) => {
+    const g = ctx.createLinearGradient(0, 0, 0, h); g.addColorStop(0, '#24324F'); g.addColorStop(1, '#111829'); ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);
+    text('9:41', w / 2, 130, 104, '#fff', 300); text('Tuesday, 14 May', w / 2, 210, 30, 'rgba(255,255,255,.7)', 600);
+    const items = [[5.2, '(312) 555-0147'], [5.45, '(312) 555-0182'], [5.7, '(773) 555-0119']];
+    items.forEach(([t0, num], i) => {
+      const k = eOut(prog(t, t0, t0 + 0.2)); if (k <= 0) return;
+      at(w / 2, 300 + i * 132 + (1 - k) * -40, 1, 0, () => {
+        ctx.globalAlpha *= k; fillRR(-(w - 40) / 2, -56, w - 40, 112, 26, 'rgba(255,255,255,.93)');
+        circle(-(w - 40) / 2 + 58, 0, 34, C.red); emoji('📞', -(w - 40) / 2 + 58, 0, 34);
+        text('Missed call', -(w - 40) / 2 + 110, -18, 32, C.ink, 800, 'left'); text(num, -(w - 40) / 2 + 110, 20, 28, C.grey, 600, 'left');
+      });
+    });
+  });
+  const kb = prog(t, 5.95, 6.2);
+  if (kb > 0) pill('3 Missed Calls', 540 + Math.sin(t * 60) * 6 * (1 - kb), 1240, 72, '#fff', C.red, { scale: eBack(kb), rot: -0.04 });
+}
+
+function s1Juggle(t) {
+  const flash = 0.5 + 0.5 * Math.sin(t * 16);
+  bgGrad(mix('#A7B4C6', '#C99A9F', flash * 0.6), '#7C8AA0'); ghosts(t, 0.2, 6);
+  const P = { x: 540, y: 1150, s: 1.55, mood: 'stressed', pose: 'twoPh', t, look: Math.sin(t * 14) * 7, prop: 'handset', spikes: true, rot: Math.sin(t * 8) * 0.03 };
+  person(OWNER, { ...P, part: 'body' });
+  desk(P.y + 140 * P.s, '#B89F86', '#977F69');
+  deskPhone(860, 1440, 1.0, t, true);
+  for (let i = 0; i < 6; i++) {
+    const k = ((t - 6.5) * 0.7 + rnd(i)) % 1;
+    flyingSheet(540 + Math.cos(i * 1.1) * (260 + k * 420), 980 + Math.sin(i * 1.7) * 200 - k * 380, k * 6 + i, 0.9);
+  }
+  pill('2 calls waiting', 540, 600, 50, '#fff', '#B3342F', { scale: eBack(prog(t, 6.65, 6.95)) });
+}
+
+function s1Angry(t) {
+  bgGrad('#C9A2A3', '#9E6E73');
+  person(CUST2, { x: 540, y: 1230, s: 1.4, mood: 'angry', pose: 'phoneR', t, prop: 'smart', look: Math.sin(t * 10) * 3, rot: Math.sin(t * 20) * 0.015 });
+  pill('📵  No answer…', 320, 650, 48, '#fff', '#3B2B33', { scale: eBack(prog(t, 8.05, 8.3)) });
+  bubble(1000, 724, 520, 'I’ll call someone else!', { k: prog(t, 8.5, 8.75), tail: 'right', size: 42, fill: '#fff', color: '#B3342F', weight: 800 });
+}
+
+function scene1(t) {
+  if (t < 3.7) s1Desk(t); else if (t < 5.1) s1Hold(t); else if (t < 6.5) s1Missed(t); else if (t < 7.9) s1Juggle(t); else s1Angry(t);
+  const heads = [[5.2, 'Missed Calls.', 300, -0.03], [8.0, 'Lost Customers.', 412, 0.02], [8.8, 'Wasted Time.', 524, -0.015]];
+  for (const [t0, str, y, rot] of heads) { const k = prog(t, t0, t0 + 0.22); if (k > 0) pill(str, W / 2, y, 78, '#fff', C.red, { scale: lerp(1.9, 1, eOut(k)), alpha: k * 2.5, rot }); }
+  for (const c of [3.7, 5.1, 6.5, 7.9]) { const k = prog(t, c, c + 0.14); if (k > 0 && k < 1) { ctx.fillStyle = `rgba(255,255,255,${0.4 * (1 - k)})`; ctx.fillRect(0, 0, W, H); } }
+}
+
+function transition1(t) {
+  ctx.fillStyle = `rgba(10,15,30,${0.4 * prog(t, 9.25, 9.6)})`; ctx.fillRect(0, 0, W, H);
+  const k = eInOut(prog(t, 9.6, 10.45)), r = k * 1500, cx = 540, cy = 1000;
+  if (r <= 0) return;
+  ctx.save(); ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.clip(); scene2(t); ctx.restore();
+  ctx.save(); shadow(46, 'rgba(120,230,255,.95)', 0); ctx.strokeStyle = 'rgba(225,250,255,.95)'; ctx.lineWidth = 6 + 18 * (1 - k);
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke(); ctx.restore();
+  for (let i = 0; i < 18; i++) { const a = i / 18 * Math.PI * 2 + t; sparkle(cx + Math.cos(a) * r, cy + Math.sin(a) * r, 16 + 10 * rnd(i), 1 - k); }
+}
+
+// ============================================================================================
+//  Scene 2 (10–18 s): meet the AI voice agent
+// ============================================================================================
+function brightRoom(t) {
+  bgGrad('#F3FBFF', '#C3E8F7');
+  softBlobs(t, [['rgba(0,151,178,.10)', 160, 820, 240], ['rgba(108,92,231,.09)', 940, 1500, 300], ['rgba(62,194,220,.13)', 980, 640, 180]]);
+  windowFrame(60, 600, 300, 380); windowFrame(770, 1420, 250, 300, '#E3F6FF');
+  ctx.fillStyle = 'rgba(255,255,255,.55)'; ctx.fillRect(0, 1530, W, H);
+  plant(160, 1640, 1.0);
+}
+
+function scene2(t) {
+  brightRoom(t);
+  const ap = eBack(prog(t, 10.0, 10.55));
+  const talk = (t > 12.45 && t < 16.7) ? talkAmt(t) : 0;
+  const wave = clamp(prog(t, 10.5, 10.8)) * (1 - prog(t, 11.7, 12.0));
+  if (ap > 0) at(540, 1010, 1.1 * ap, 0, () => drawAgent(t, { talk, wave }));
+  burst(t, 10.05, 540, 1010, 16, 420, '#fff', 3);
+  const k1 = prog(t, 10.45, 10.75), k2 = prog(t, 10.62, 10.95);
+  pill('Meet Your', W / 2, 296, 92, C.navy, null, { scale: lerp(0.6, 1, eBack(k1)), alpha: k1 });
+  pill('AI Voice Agent!', W / 2, 410, 92, '#fff', brandGrad, { scale: eBack(k2), alpha: k2 });
+  // Incoming call → answered instantly → the agent greets the caller.
+  const kIn = eOut(prog(t, 11.3, 11.6)), answered = t >= 12.0, kOut = prog(t, 12.4, 12.6);
+  if (kIn > 0 && kOut < 1) at(W / 2, lerp(520, 640, kIn), 1, 0, () => {
+    ctx.globalAlpha *= kIn * (1 - kOut);
+    const flash = answered ? 1 - prog(t, 12.0, 12.3) : 0;
+    shadow(26, 'rgba(10,25,60,.22)', 12); fillRR(-430, -70, 860, 140, 46, answered ? mix('#FFFFFF', '#C9F5DD', flash) : '#fff'); noShadow();
+    if (!answered) { const p = (t * 2) % 1; circle(-354, 0, 40 + p * 26, `rgba(31,176,106,${0.4 * (1 - p)})`); }
+    circle(-354, 0, 42, C.green);
+    if (answered) check(-354, 2, 20, '#fff'); else emoji('📞', -354, 0, 40);
+    text(answered ? 'Answered instantly' : 'Incoming call…', -292, -18, 44, C.ink, 800, 'left');
+    text(answered ? 'Connected · 00:01' : 'Customer · (312) 555-0187', -292, 28, 30, C.grey, 600, 'left');
+  });
+  const greet = 'Hi! Thanks for calling. How can I help you today?';
+  const chars = Math.floor((t - 12.55) * 26);
+  bubble(W / 2, 560, 860, greet, { k: prog(t, 12.4, 12.7), tail: 'down', tailX: 470, size: 46, chars, color: C.ink });
+}
+
+// ============================================================================================
+//  Scene 3 (18–33 s): what it does, one benefit at a time
+// ============================================================================================
+const CHIPS = [[18.5, '⏰', '24/7 Availability'], [21.1, '⚡', 'Instant Call Answering'], [23.7, '📅', 'Smart Appointment Booking'], [29.2, '😊', 'More Happy Customers']];
+function chips(t) {
+  CHIPS.forEach(([t0, icon, label], i) => {
+    const k = prog(t, t0, t0 + 0.35); if (k <= 0) return;
+    const current = i === CHIPS.length - 1 || t < CHIPS[i + 1][0];
+    at(W / 2, 252 + i * 98, eBack(k), 0, () => {
+      font(46, 800); const w = ctx.measureText(label).width + 150, h = 84;
+      shadow(18, 'rgba(10,30,60,.22)', 8); fillRR(-w / 2, -h / 2, w, h, 42, '#fff'); noShadow();
+      circle(-w / 2 + 46, 0, 31, current ? C.teal : C.green);
+      if (current) emoji(icon, -w / 2 + 46, 0, 34); else check(-w / 2 + 46, 1, 14, '#fff');
+      text(label, -w / 2 + 92, 4, 46, C.ink, 800, 'left');
+    });
+  });
+}
+
+function v247(t) {
+  const lt = clamp((t - 18.0) / 2.8), night = eInOut(clamp((lt - 0.2) / 0.55));
+  bgGrad(mix('#86D6F7', '#0F1B47', night), mix('#E2F6FF', '#2B2F72', night));
+  for (let i = 0; i < 40; i++) sparkle(rnd(i) * W, 500 + rnd(i + 50) * 900, 6 + 6 * rnd(i + 3), night * (0.5 + 0.5 * Math.sin(t * 5 + i)));
+  circle(850, lerp(700, 1300, night), 80, `rgba(255,214,90,${clamp(1 - night * 1.8)})`);
+  ctx.save(); ctx.globalAlpha *= night; circle(230, lerp(1200, 680, night), 70, '#F4F1DE'); circle(262, lerp(1180, 660, night), 62, mix('#86D6F7', '#0F1B47', night)); ctx.restore();
+  at(540, 1080, 0.85, 0, () => drawAgent(t, { talk: talkAmt(t) * 0.9 }));
+  const label = lt < 0.33 ? '9:00 AM' : lt < 0.66 ? '6:30 PM' : '3:12 AM';
+  pill(`🕒  ${label}  ·  Answered ✓`, W / 2, 520, 46, C.ink, '#fff', { weight: 800, scale: eBack(prog(t, 18.3, 18.6)) });
+}
+
+function vInstant(t) {
+  bgGrad('#EAF7FF', '#BCE2F8');
+  for (let i = 0; i < 9; i++) { const y = 500 + i * 130, x = ((t * 900 + i * 377) % 1600) - 300; fillRR(x, y, 220 + 80 * rnd(i), 10, 5, 'rgba(0,151,178,.16)'); }
+  const answered = t >= 21.25;
+  smartphone(540, 1010, 360, 660, Math.sin(t * 2) * 0.03, (w, h) => {
+    const g = ctx.createLinearGradient(0, 0, 0, h); g.addColorStop(0, answered ? '#0F7E92' : '#123A57'); g.addColorStop(1, '#0B1B33'); ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);
+    if (!answered) {
+      for (let i = 0; i < 3; i++) { const p = (t * 1.6 + i / 3) % 1; circle(w / 2, 230, 70 + p * 90, `rgba(255,255,255,${0.25 * (1 - p)})`); }
+      avatar(CUST1, w / 2, 230, 70); text('Incoming call…', w / 2, 360, 32, '#fff', 700);
+      circle(w * 0.28, h - 90, 40, C.red); circle(w * 0.72, h - 90, 40 + 4 * Math.sin(t * 20), C.green);
+    } else {
+      agentBadge(w / 2, 220, 76); text('AI Voice Agent', w / 2, 340, 32, '#fff', 800);
+      text('Connected · 00:0' + Math.min(9, 1 + Math.floor((t - 21.25) * 1.5)), w / 2, 384, 26, 'rgba(255,255,255,.8)', 600);
+      for (let i = 0; i < 9; i++) { const bh = 20 + 70 * Math.abs(Math.sin(t * 9 + i * 1.3)); fillRR(w / 2 - 120 + i * 28, 480 - bh / 2, 16, bh, 8, C.cyan); }
+    }
+  });
+  pill('⚡ Answered in 1 ring', W / 2, 560, 50, '#fff', brandGrad, { scale: eBack(prog(t, 21.35, 21.65)), weight: 800 });
+}
+
+function vBook(t) {
+  bgGrad('#F1F5FF', '#D7E0FF');
+  const k = eOut(prog(t, 23.45, 23.8));
+  at(0, (1 - k) * 60, 1, 0, () => {
+    card(110, 600, 860, 600, { r: 44 });
+    emoji('📅', 190, 668, 46); text('Book an appointment', 230, 668, 44, C.ink, 800, 'left');
+    const days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'], times = ['9:00', '10:30', '1:00', '3:30'];
+    days.forEach((d, i) => text(d, 300 + i * 136, 752, 32, C.grey, 700));
+    times.forEach((tm, j) => text(tm, 196, 830 + j * 92, 30, C.grey, 600));
+    const target = [1, 1], taken = [[0, 0], [2, 1], [3, 2], [4, 0], [0, 3], [2, 3]];
+    const pick = prog(t, 24.1, 24.5), booked = t >= 24.6;
+    for (let i = 0; i < 5; i++) for (let j = 0; j < 4; j++) {
+      const x = 300 + i * 136 - 56, y = 830 + j * 92 - 34, isT = i === target[0] && j === target[1];
+      let fill = taken.some(([a, b]) => a === i && b === j) ? '#E3DEFF' : '#EEF2F8';
+      if (isT && booked) fill = C.teal;
+      fillRR(x, y, 112, 68, 16, fill);
+      if (isT && booked) check(x + 56, y + 34, 16, '#fff');
+      if (isT && !booked && pick > 0) { ctx.strokeStyle = `rgba(0,151,178,${pick})`; ctx.lineWidth = 7; rr(x - 6, y - 6, 124, 80, 20); ctx.stroke(); }
+    }
+  });
+  burst(t, 24.6, 436, 888, 10, 150, C.yellow, 11);
+  const kt = prog(t, 25.0, 25.3);
+  pill('✅  Booked: Tue 10:30 AM', W / 2, 1238, 46, C.ink, '#fff', { scale: eBack(kt), weight: 800 });
+}
+
+function vFaq(t) {
+  bgGrad('#F4F1FF', '#DCD6FF');
+  const q1 = prog(t, 26.4, 26.65), a1 = prog(t, 27.05, 27.3), q2 = prog(t, 27.85, 28.1);
+  if (q1 > 0) at(130, 690, eBack(q1), 0, () => avatar(CUST1, 0, 0, 56));
+  bubble(206, 620, 700, 'Are you open on Sundays?', { k: q1, tail: 'left', size: 44 });
+  if (t > 26.7) at(966, 900, eBack(prog(t, 26.7, 26.95)), 0, () => agentBadge(0, 0, 56));
+  if (t > 26.75 && t < 27.05) { fillRR(700, 850, 180, 90, 40, C.teal); for (let i = 0; i < 3; i++) circle(745 + i * 45, 895 + Math.sin(t * 20 + i) * 6, 11, '#fff'); }
+  bubble(890, 820, 800, 'Yes! We’re open 10 AM to 4 PM.', { k: a1, tail: 'right', size: 44, fill: C.teal, color: '#fff' });
+  if (q2 > 0) at(130, 1100, eBack(q2), 0, () => avatar(CUST1, 0, 0, 56));
+  bubble(206, 1030, 700, 'Perfect, see you then!', { k: q2, tail: 'left', size: 44 });
+}
+
+function vMulti(t) {
+  bgGrad('#EAF9F3', '#C8EEDC');
+  at(300, 1120, 0.62, 0, () => drawAgent(t, { talk: talkAmt(t) }));
+  const calls = [['Booking', 29.6], ['Question', 30.0], ['Reschedule', 30.4]];
+  calls.forEach(([label, done], i) => {
+    const k = eBack(prog(t, 28.95 + i * 0.15, 29.3 + i * 0.15)); if (k <= 0) return;
+    at(300, 668 + i * 98, k, 0, () => {
+      shadow(16, 'rgba(10,40,30,.18)', 6); fillRR(-230, -40, 460, 80, 40, '#fff'); noShadow();
+      const ok = t >= done; circle(-190, 0, 26, ok ? C.green : C.teal);
+      if (ok) check(-190, 1, 11, '#fff'); else emoji('📞', -190, 0, 26);
+      text(`Call ${i + 1} · ${label}`, -150, 3, 34, C.ink, 800, 'left');
+      if (!ok) for (let b = 0; b < 5; b++) { const bh = 10 + 26 * Math.abs(Math.sin(t * 10 + b + i)); fillRR(150 + b * 14, -bh / 2, 8, bh, 4, C.teal); }
+    });
+  });
+  const P = { x: 790, y: 1100, s: 0.78, mood: 'happy', pose: 'typing', t };
+  person(OWNER, { ...P, part: 'body' });
+  desk(P.y + 140 * P.s, '#F2E3CF', '#E3CCAE');
+  at(790, 1205, 1, 0, () => { fillRR(-150, -78, 300, 160, 16, '#C9D1DE'); circle(0, 0, 18, '#F4F6FA'); fillRR(-170, 76, 340, 16, 8, '#AEB7C6'); });
+  pill('Focus time', 790, 820, 34, '#fff', C.violet, { scale: eBack(prog(t, 29.9, 30.2)), weight: 800 });
+  const ks = prog(t, 30.5, 30.8); if (ks > 0) for (let i = 0; i < 5; i++) star(188 + i * 56, 952, 24 * eBack(clamp(ks * 1.6 - i * 0.15)), '#FFC53D');
+  for (let i = 0; i < 6; i++) { const ph = ((t - 29.3) * 0.6 + i / 6) % 1; if (t > 29.3) emoji(i % 2 ? '💙' : '😊', 560 + Math.sin(i * 3) * 40, 900 - ph * 300, 44 * (1 - ph * 0.4)); }
+}
+
+const VIGNETTES = [[18.0, v247], [20.8, vInstant], [23.4, vBook], [26.2, vFaq], [28.8, vMulti]];
+function scene3(t) {
+  let i = VIGNETTES.length - 1; while (i > 0 && t < VIGNETTES[i][0]) i--;
+  const [t0, fn] = VIGNETTES[i], k = eInOut(prog(t, t0, t0 + 0.38));
+  const prev = i === 0 ? scene2 : VIGNETTES[i - 1][1];
+  if (k < 1) { ctx.save(); ctx.translate(-W * k, 0); prev(t); ctx.restore(); }
+  ctx.save(); ctx.translate(W * (1 - k), 0); fn(t); ctx.restore();
+  chips(t);
+}
+
+// ============================================================================================
+//  Scene 4 (33–40 s): the owner, relaxed, growing the business
+// ============================================================================================
+function scene4(t) {
+  bgGrad('#FFF7EA', '#FFE0BE');
+  ctx.save(); ctx.globalAlpha = 0.35; for (let i = 0; i < 5; i++) { ctx.fillStyle = '#FFF3C4'; ctx.beginPath(); ctx.moveTo(-100, -100); ctx.lineTo(500 + i * 160, 1900); ctx.lineTo(620 + i * 160, 1900); ctx.closePath(); ctx.fill(); } ctx.restore();
+  windowFrame(720, 900, 290, 300, '#FFF0CF'); plant(960, 1680, 0.9);
+  const P = { x: 540, y: 1180, s: 1.15, mood: 'happy', pose: 'relaxed', t: t, rot: Math.sin(t * 1.6) * 0.03 };
+  person(OWNER, { ...P, part: 'body' });
+  desk(P.y + 140 * P.s, '#F4E1C8', '#E5C7A2');
+  at(210, 1376, 1, 0, () => { fillRR(-46, -70, 92, 96, 18, '#FFFFFF'); ctx.strokeStyle = '#FFFFFF'; ctx.lineWidth = 14; ctx.beginPath(); ctx.arc(52, -24, 24, -1.3, 1.3); ctx.stroke(); fillRR(-46, -70, 92, 22, 10, C.teal); });
+  at(900, 1150, 0.4, 0, () => drawAgent(t, { talk: talkAmt(t) }));
+  if (t > 34.6) for (let i = 0; i < 3; i++) { const ph = ((t - 34.6) * 0.8 + i / 3) % 1; pill('✓', 960 + i * 10, 1060 - ph * 140, 30, '#fff', C.green, { alpha: 1 - ph, pad: 14 }); }
+  const n1 = eBack(prog(t, 34.0, 34.3)), n2 = eBack(prog(t, 35.0, 35.3));
+  if (n1 > 0) at(290, 560, n1, 0, () => { card(-225, -48, 450, 96, { r: 30 }); circle(-175, 0, 28, C.green); check(-175, 1, 12, '#fff'); text('AI answered 3 calls', -130, 3, 34, C.ink, 800, 'left'); });
+  if (n2 > 0) at(290, 676, n2, 0, () => { card(-225, -48, 450, 96, { r: 30 }); emoji('📅', -175, 0, 40); text('New booking · Thu 2 PM', -130, 3, 31, C.ink, 800, 'left'); });
+  const kc = eOut(prog(t, 34.4, 34.7));
+  if (kc > 0) at(800, 640, kc, 0, () => {
+    card(-210, -130, 420, 260, { r: 34 });
+    text('Bookings', -170, -84, 32, C.grey, 700, 'left');
+    const grow = eOut(prog(t, 34.6, 35.8)), hs = [50, 72, 92, 128, 170];
+    hs.forEach((hh, i) => { const bh = hh * grow; fillRR(-160 + i * 66, 100 - bh, 44, bh, 10, i === 4 ? C.teal : '#9ADBE8'); });
+    if (grow > 0.6) { ctx.strokeStyle = C.green; ctx.lineWidth = 9; ctx.lineCap = 'round'; ctx.beginPath(); ctx.moveTo(-150, 40); ctx.lineTo(120, -80); ctx.stroke(); ctx.beginPath(); ctx.moveTo(84, -84); ctx.lineTo(126, -84); ctx.lineTo(120, -44); ctx.stroke(); }
+  });
+  const k1 = prog(t, 33.6, 33.9), k2 = prog(t, 33.85, 34.15);
+  pill('Work Smarter.', W / 2, 296, 92, C.navy, null, { scale: lerp(0.6, 1, eBack(k1)), alpha: k1 });
+  pill('Grow Faster.', W / 2, 408, 92, '#fff', brandGrad, { scale: eBack(k2), alpha: k2 });
+}
+
+// ============================================================================================
+//  Scene 5 (40–45 s): call to action
+// ============================================================================================
+function scene5(t) {
+  bgGrad('#0097B2', '#4B3FD1', true);
+  ctx.save(); ctx.translate(540, 840); ctx.rotate(t * 0.15);
+  for (let i = 0; i < 14; i++) { ctx.rotate(Math.PI / 7); ctx.fillStyle = 'rgba(255,255,255,.07)'; ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(-90, -1500); ctx.lineTo(90, -1500); ctx.closePath(); ctx.fill(); }
+  ctx.restore();
+  for (let i = 0; i < 24; i++) sparkle(rnd(i + 3) * W, 250 + rnd(i + 70) * 1300, 8 + 10 * rnd(i), 0.5 + 0.5 * Math.sin(t * 4 + i * 2));
+  const ka = eBack(prog(t, 40.0, 40.5));
+  if (ka > 0) at(540, 820, 0.85 * ka, 0, () => drawAgent(t, { talk: t > 40.2 && t < 44.8 ? talkAmt(t) : 0, wave: clamp(prog(t, 40.4, 40.7)) * (1 - prog(t, 41.6, 41.9)), glow: 1.3 }));
+  const lines = [['Your Business', 286, 40.3], ['Deserves an', 386, 40.45]];
+  for (const [s, y, t0] of lines) { const k = prog(t, t0, t0 + 0.3); pill(s, W / 2, y, 88, '#fff', null, { scale: lerp(0.6, 1, eBack(k)), alpha: k }); }
+  pill('AI Voice Agent.', W / 2, 496, 88, C.navy, C.yellow, { scale: eBack(prog(t, 40.6, 40.95)) });
+  const kb = prog(t, 42.0, 42.35);
+  if (kb > 0) {
+    const pulse = 1 + 0.035 * Math.sin((t - 42) * 7);
+    pill('Get Started Today!', W / 2, 1140, 66, C.teal, '#fff', { scale: eBack(kb) * pulse, weight: 900, pad: 56 });
+    burst(t, 42.0, 540, 1140, 18, 480, C.yellow, 21);
+  }
+  const kl = prog(t, 42.6, 42.95);
+  if (OPT.brand && kl > 0 && logo.complete) at(W / 2, 1258, 1, 0, () => {
+    ctx.globalAlpha *= kl; font(48, 800); const tw = ctx.measureText('Frontly').width, total = 64 + 16 + tw;
+    circle(-total / 2 + 32, 0, 38, '#fff'); ctx.drawImage(logo, -total / 2, -32, 64, 64); text('Frontly', -total / 2 + 84, 2, 48, '#fff', 800, 'left');
+  });
+}
+
+// ============================================================================================
+//  Subtitles (the voiceover, in short chunks) and the frame
+// ============================================================================================
+const SUBS = [
+  [0.3, 1.9, 'Still handling every'], [1.9, 3.3, 'customer call manually?'], [3.5, 5.4, 'Missing calls, wasting time'], [5.4, 7.3, 'and struggling to keep up'], [7.3, 9.2, 'with customers?'],
+  [10.5, 12.3, 'Meet your AI Voice Agent —'], [12.4, 13.6, 'your intelligent'], [13.6, 15.0, 'virtual receptionist'], [15.0, 16.8, 'that never gets tired.'],
+  [18.3, 20.0, 'It answers calls 24/7,'], [20.0, 22.0, 'handles customer questions,'], [22.0, 23.8, 'books appointments'], [23.8, 25.4, 'and manages conversations'], [25.4, 26.9, 'automatically —'], [27.2, 28.7, 'so you never miss'], [28.7, 30.6, 'another opportunity.'],
+  [33.4, 34.4, 'Save time,'], [34.4, 36.2, 'improve customer experience'], [36.3, 37.6, 'and focus on growing'], [37.6, 38.9, 'your business.'],
+  [40.2, 41.7, 'Let AI handle the calls.'], [41.8, 43.2, 'You handle the growth.'], [43.4, 44.9, 'Get started today!'],
+];
+function subtitles(t) {
+  const s = SUBS.find(([a, b]) => t >= a && t < b); if (!s) return;
+  const k = prog(t, s[0], s[0] + 0.12);
+  pill(s[2], W / 2, 1372, 60, '#fff', 'rgba(8,14,34,.82)', { scale: lerp(0.92, 1, eOut(k)), alpha: k, weight: 800, pad: 34, glow: false });
+}
+
+function offscreen(fn) { const prev = ctx; ctx = buf.getContext('2d'); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1; ctx.clearRect(0, 0, W, H); fn(); ctx = prev; }
+function fadeIn(fn, k) { if (k <= 0) return; offscreen(fn); ctx.save(); ctx.globalAlpha = k; ctx.drawImage(buf, 0, 0); ctx.restore(); }
+
+function render(t) {
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1; noShadow(); ctx.clearRect(0, 0, W, H);
+  if (t < 9.6) scene1(t);
+  else if (t < 10.45) { scene1(t); transition1(t); }
+  else if (t < 18) scene2(t);
+  else if (t < 33) scene3(t);
+  else if (t < 40) { scene4(t); }
+  else scene5(t);
+  if (t >= 33 && t < 33.45) fadeIn(() => scene3(t), 1 - eInOut(prog(t, 33, 33.45)));
+  if (t >= 40 && t < 40.4) fadeIn(() => scene4(t), 1 - eInOut(prog(t, 40, 40.4)));
+  if (OPT.subs) subtitles(t);
+}
+
+// ============================================================================================
+//  Sound effects (WebAudio), scheduled from the start of the timeline
+// ============================================================================================
+let A, master, monitor, recDest, noise;
+function audioInit() {
+  if (A) return;
+  A = new AudioContext({ sampleRate: 48000 });
+  const comp = A.createDynamicsCompressor(); comp.threshold.value = -16; comp.ratio.value = 4; comp.attack.value = 0.003; comp.release.value = 0.2;
+  master = A.createGain(); master.gain.value = 0.85; master.connect(comp);
+  monitor = A.createGain(); comp.connect(monitor); monitor.connect(A.destination);
+  recDest = A.createMediaStreamDestination(); comp.connect(recDest);
+  noise = A.createBuffer(1, A.sampleRate * 2, A.sampleRate); const d = noise.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+}
+function out(node, pan = 0) { const p = A.createStereoPanner(); p.pan.value = pan; node.connect(p); p.connect(master); }
+function tone(t, f, dur, o = {}) {
+  const { type = 'sine', gain = 0.2, a = 0.005, f2 = null, pan = 0, lp = null } = o;
+  const osc = A.createOscillator(); osc.type = type; osc.frequency.setValueAtTime(f, t); if (f2) osc.frequency.exponentialRampToValueAtTime(f2, t + dur);
+  const g = A.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(gain, t + a); g.gain.exponentialRampToValueAtTime(0.0001, t + a + dur);
+  let n = osc; if (lp) { const f3 = A.createBiquadFilter(); f3.type = 'lowpass'; f3.frequency.value = lp; osc.connect(f3); n = f3; }
+  n.connect(g); out(g, pan); osc.start(t); osc.stop(t + a + dur + 0.05);
+}
+function ring(t, dur, f1, f2, gain = 0.1, pan = 0) {
+  const o1 = A.createOscillator(), o2 = A.createOscillator(); o1.type = 'triangle'; o2.type = 'sine';
+  const g = A.createGain(); g.gain.setValueAtTime(0, t);
+  const lp = A.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 5200;
+  for (let k = 0, i = 0; k < dur; k += 0.045, i++) {
+    const f = i % 2 ? f2 : f1; o1.frequency.setValueAtTime(f, t + k); o2.frequency.setValueAtTime(f * 2.01, t + k);
+    g.gain.setValueAtTime(gain, t + k); g.gain.setValueAtTime(gain * 0.3, t + k + 0.028);
+  }
+  g.gain.setValueAtTime(0, t + dur);
+  o1.connect(lp); o2.connect(lp); lp.connect(g); out(g, pan); o1.start(t); o2.start(t); o1.stop(t + dur + 0.05); o2.stop(t + dur + 0.05);
+}
+function ping(t, f = 1320, gain = 0.16, pan = 0) { tone(t, f, 0.35, { gain, pan }); tone(t, f * 2, 0.2, { gain: gain * 0.3, pan }); }
+function pop(t, f = 700, gain = 0.22) { tone(t, f, 0.09, { f2: f * 0.5, gain, a: 0.002 }); }
+function ding(t, gain = 0.14) { tone(t, 1318.5, 0.3, { type: 'triangle', gain }); tone(t + 0.09, 1975.5, 0.55, { type: 'triangle', gain }); }
+function chime(t, base = 1046.5, gain = 0.09) { [1, 1.25, 1.5, 2, 2.5].forEach((m, i) => tone(t + i * 0.055, base * m, 0.9, { gain })); }
+function answerBloop(t) { tone(t, 520, 0.14, { f2: 900, gain: 0.22 }); }
+function impact(t) { tone(t, 150, 0.28, { f2: 48, gain: 0.5, a: 0.002 }); noiseHit(t, 0.12, 900, 0.18); }
+function whoosh(t, dur = 0.45, f1 = 400, f2 = 3200, gain = 0.22) {
+  const src = A.createBufferSource(); src.buffer = noise; const bp = A.createBiquadFilter(); bp.type = 'bandpass'; bp.Q.value = 1.1;
+  bp.frequency.setValueAtTime(f1, t); bp.frequency.exponentialRampToValueAtTime(f2, t + dur);
+  const g = A.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(gain, t + dur * 0.6); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  src.connect(bp); bp.connect(g); out(g); src.start(t); src.stop(t + dur + 0.05);
+}
+function noiseHit(t, dur, lpF, gain) { const src = A.createBufferSource(); src.buffer = noise; const lp = A.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = lpF; const g = A.createGain(); g.gain.setValueAtTime(gain, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur); src.connect(lp); lp.connect(g); out(g); src.start(t); src.stop(t + dur + 0.05); }
+function buzz(t, dur) { for (let k = 0; k < dur; k += 0.22) tone(t + k, 110, 0.13, { type: 'sawtooth', gain: 0.16, lp: 320 }); }
+function busy(t, n) { for (let i = 0; i < n; i++) { tone(t + i * 0.42, 480, 0.24, { gain: 0.07, lp: 2400 }); tone(t + i * 0.42, 620, 0.24, { gain: 0.07, lp: 2400 }); } }
+function holdMusic(t) {
+  const notes = [76, 79, 84, 79, 77, 81, 84, 81, 76, 79, 83, 79]; const midi = n => 440 * Math.pow(2, (n - 69) / 12);
+  notes.forEach((n, i) => tone(t + i * 0.11, midi(n), 0.22, { type: 'triangle', gain: 0.07, lp: 1900 }));
+}
+function sparkles(t, n = 6) { for (let i = 0; i < n; i++) tone(t + i * 0.045, 2400 + rnd(i + t) * 2200, 0.18, { gain: 0.05 }); }
+function riser(t, dur) { tone(t, 220, dur, { type: 'sawtooth', f2: 880, gain: 0.05, lp: 2600, a: dur * 0.8 }); }
+
+function scheduleAudio(T) {
+  const s = x => T + x;
+  ring(s(0.15), 1.0, 1150, 1420, 0.09, -0.5); ring(s(0.6), 1.0, 980, 1230, 0.08, 0.5); ring(s(2.1), 1.0, 1150, 1420, 0.09, -0.5); ring(s(2.6), 1.0, 980, 1230, 0.08, 0.5);
+  ring(s(1.25), 0.7, 1500, 1800, 0.05, -0.2); ring(s(3.0), 0.6, 1320, 1620, 0.05, 0.3);
+  [0.8, 1.4, 2.0, 2.7].forEach((x, i) => ping(s(x), 1200 + i * 120, 0.12, i % 2 ? 0.4 : -0.4));
+  whoosh(s(3.62), 0.22, 600, 3000, 0.16); holdMusic(s(3.75));
+  whoosh(s(5.02), 0.22, 600, 3000, 0.16); buzz(s(5.12), 0.4); ping(s(5.2), 880, 0.14); ping(s(5.45), 880, 0.14); ping(s(5.7), 880, 0.14);
+  tone(s(5.95), 740, 0.22, { type: 'square', gain: 0.06, lp: 2000 }); tone(s(6.1), 554, 0.3, { type: 'square', gain: 0.06, lp: 2000 });
+  impact(s(5.2));
+  whoosh(s(6.42), 0.22, 600, 3000, 0.16); ring(s(6.5), 1.3, 1150, 1420, 0.09, -0.4); ring(s(6.7), 1.2, 980, 1230, 0.08, 0.4); noiseHit(s(6.55), 0.3, 3000, 0.06);
+  whoosh(s(7.82), 0.22, 600, 3000, 0.16); busy(s(8.0), 4); impact(s(8.0)); impact(s(8.8));
+  whoosh(s(9.45), 1.0, 300, 5000, 0.28); chime(s(9.95), 1046.5, 0.1); sparkles(s(10.0), 8);
+  pop(s(10.1), 600); ding(s(10.5), 0.1); pop(s(10.7), 800);
+  ring(s(11.35), 0.55, 880, 1100, 0.06); answerBloop(s(12.0)); ding(s(12.05), 0.08); pop(s(12.45), 650);
+  whoosh(s(17.95), 0.38, 500, 3600, 0.2);
+  [18.5, 21.1, 23.7, 29.2].forEach(x => { pop(s(x), 760, 0.2); ding(s(x + 0.06), 0.07); });
+  [20.75, 23.35, 26.15, 28.75].forEach(x => whoosh(s(x), 0.38, 500, 3600, 0.18));
+  ring(s(20.9), 0.32, 880, 1100, 0.06); answerBloop(s(21.25)); pop(s(21.4), 900);
+  pop(s(24.1), 500, 0.12); ding(s(24.6), 0.12); sparkles(s(24.65), 5); pop(s(25.0), 820);
+  pop(s(26.4), 620); pop(s(27.05), 820); pop(s(27.85), 620);
+  [29.6, 30.0, 30.4].forEach(x => ding(s(x), 0.08)); sparkles(s(30.5), 6);
+  whoosh(s(32.95), 0.5, 400, 2600, 0.16); pop(s(33.6), 600); pop(s(33.85), 820);
+  ping(s(34.0), 1320, 0.1); riser(s(34.4), 1.3); ping(s(35.0), 1480, 0.1);
+  whoosh(s(39.9), 0.6, 300, 4200, 0.22); chime(s(40.1), 784, 0.09); pop(s(40.35), 600); pop(s(40.5), 700); pop(s(40.65), 880);
+  pop(s(42.0), 900, 0.25); chime(s(42.02), 1046.5, 0.1); sparkles(s(42.05), 8); tone(s(42.6), 1568, 0.8, { type: 'triangle', gain: 0.08 });
+  sparkles(s(43.4), 6); chime(s(44.3), 1318.5, 0.07);
+}
+
+// ============================================================================================
+//  Playback, recording and frame sheets
+// ============================================================================================
+const status = msg => { document.getElementById('status').textContent = msg; };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+let running = false;
+
+function runTimeline(clock) {
+  return new Promise(resolve => {
+    const frame = () => { const t = clock(); render(clamp(t, 0, DUR)); status(`t = ${clamp(t, 0, DUR).toFixed(2)} s`); if (t < DUR) requestAnimationFrame(frame); else resolve(); };
+    requestAnimationFrame(frame);
+  });
+}
+
+async function play() {
+  if (running) return; running = true;
+  audioInit(); await A.resume(); monitor.gain.value = 1;
+  const T0 = A.currentTime + 0.1; scheduleAudio(T0);
+  await runTimeline(() => A.currentTime - T0);
+  running = false; status('Done.');
+}
+
+async function recordVideo(name) {
+  if (running) return 'busy'; running = true;
+  audioInit(); await A.resume(); monitor.gain.value = 0;
+  const mime = ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus'].find(m => MediaRecorder.isTypeSupported(m));
+  const stream = new MediaStream([...main.captureStream(30).getVideoTracks(), ...recDest.stream.getAudioTracks()]);
+  const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 14_000_000, audioBitsPerSecond: 192_000 });
+  const chunks = []; rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+  render(0); rec.start(1000); await sleep(300);
+  const T0 = A.currentTime + 0.05; scheduleAudio(T0);
+  let frames = 0; await runTimeline(() => { frames++; return A.currentTime - T0; });
+  await sleep(250); rec.stop(); await new Promise(r => { rec.onstop = r; });
+  const blob = new Blob(chunks, { type: mime }), file = `${name}.${mime.startsWith('video/mp4') ? 'mp4' : 'webm'}`;
+  status(`Saving ${file} (${(blob.size / 1048576).toFixed(1)} MB)…`);
+  const res = await fetch(`/save?name=${encodeURIComponent(file)}`, { method: 'POST', body: blob });
+  running = false; const msg = `${await res.text()} · ${(blob.size / 1048576).toFixed(1)} MB · ${frames} frames drawn · ${mime}`; status(msg); return msg;
+}
+
+/** Renders the given moments side by side into one PNG in ./out, for checking the frames. */
+async function sheet(times, name, cols = 4, cw = 360) {
+  const ch = cw * 16 / 9, pad = 12, rows = Math.ceil(times.length / cols);
+  const sc = document.createElement('canvas'); sc.width = cols * (cw + pad) + pad; sc.height = rows * (ch + 46) + pad;
+  const s = sc.getContext('2d'); s.fillStyle = '#111'; s.fillRect(0, 0, sc.width, sc.height);
+  times.forEach((t, i) => {
+    render(t); const x = pad + (i % cols) * (cw + pad), y = pad + Math.floor(i / cols) * (ch + 46);
+    s.drawImage(main, x, y, cw, ch); s.fillStyle = '#fff'; s.font = 'bold 22px Segoe UI'; s.fillText(`t = ${t}`, x + 4, y + ch + 30);
+  });
+  const blob = await new Promise(r => sc.toBlob(r, 'image/png'));
+  return (await fetch(`/save?name=${encodeURIComponent(name)}.png`, { method: 'POST', body: blob })).text();
+}
+
+/** Renders the sound effects offline, without playing them, and reports loudness per second. */
+async function analyseAudio() {
+  const saved = { A, master, noise }, off = new OfflineAudioContext(2, 48000 * (DUR + 1), 48000);
+  A = off; noise = null;
+  const comp = off.createDynamicsCompressor(); comp.threshold.value = -16; comp.ratio.value = 4; comp.attack.value = 0.003; comp.release.value = 0.2;
+  master = off.createGain(); master.gain.value = 0.85; master.connect(comp); comp.connect(off.destination);
+  noise = off.createBuffer(1, 96000, 48000); const nd = noise.getChannelData(0); for (let i = 0; i < nd.length; i++) nd[i] = Math.random() * 2 - 1;
+  scheduleAudio(0);
+  const res = await off.startRendering();
+  ({ A, master, noise } = saved);
+  const d = res.getChannelData(0), perSec = [];
+  let peak = 0;
+  for (let s = 0; s < DUR; s++) { let p = 0, sum = 0; for (let i = s * 48000; i < (s + 1) * 48000; i++) { const v = Math.abs(d[i]); if (v > p) p = v; sum += v * v; } peak = Math.max(peak, p); perSec.push(`${s}s:${(20 * Math.log10(Math.sqrt(sum / 48000) + 1e-9)).toFixed(0)}dB`); }
+  return { peakDb: (20 * Math.log10(peak)).toFixed(1), rmsPerSecond: perSec.join(' ') };
+}
+
+Object.assign(window, { render, sheet, recordVideo, play, analyseAudio });
+document.getElementById('play').onclick = () => play();
+document.getElementById('rec').onclick = () => { OPT.subs = true; recordVideo('ai-voice-agent-promo'); };
+document.getElementById('recNoSubs').onclick = () => { OPT.subs = false; recordVideo('ai-voice-agent-promo-no-subtitles').then(() => { OPT.subs = params.get('subs') !== '0'; }); };
+logo.onload = () => render(Number(params.get('t') ?? 0));
+render(Number(params.get('t') ?? 0));
+</script>
+</body>
+</html>

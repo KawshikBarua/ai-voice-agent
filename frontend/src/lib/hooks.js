@@ -1,7 +1,17 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 
-/** Width from which a list is shown as a table rather than as cards. */
-export const DESKTOP = '(min-width: 768px)'
+/**
+ * Width from which a list is shown as a table rather than as cards.
+ *
+ * The tables have about 720px of fixed columns, and the name column takes what is left. At the
+ * old 768px threshold — and all the way up to roughly 1150px once the sidebar is on screen —
+ * nothing was left: the caller's name was squeezed to nothing and the phone number was drawn
+ * over the avatar. Cards read well at any width, so they now stay until a table truly fits.
+ */
+export const DESKTOP = '(min-width: 1180px)'
+
+/** Wide enough for a table to carry an extra column beside the ones it always has. */
+export const WIDE = '(min-width: 1440px)'
 
 /** Tracks a media query, so only one of the two layouts is ever mounted — rendering both and
  *  hiding one with CSS would double every row in the DOM. */

@@ -34,15 +34,15 @@ public class EmployeeRepository : IEmployeeRepository
         SELECT e.*,
                (SELECT COUNT(*) FROM Appointments a
                 WHERE a.OrganizationId = e.OrganizationId AND a.EmployeeId = e.Id
-                  AND a.IsDeleted = 0 AND a.Status NOT IN ('Cancelled','Missed')
-                  AND a.StartAt >= GETUTCDATE()) AS UpcomingAppointments
+                  AND a.IsDeleted = false AND a.Status NOT IN ('Cancelled','Missed')
+                  AND a.StartAt >= (now() AT TIME ZONE 'utc')) AS UpcomingAppointments
         FROM Employees e";
 
     public async Task<IEnumerable<Employee>> ListAsync(int orgId)
     {
         using var conn = _db.Create();
         return await conn.QueryAsync<Employee>(
-            $"{SelectSql} WHERE e.OrganizationId=@orgId AND e.IsDeleted=0 ORDER BY e.IsActive DESC, e.Name",
+            $"{SelectSql} WHERE e.OrganizationId=@orgId AND e.IsDeleted = false ORDER BY e.IsActive DESC, e.Name",
             new { orgId });
     }
 
@@ -50,7 +50,7 @@ public class EmployeeRepository : IEmployeeRepository
     {
         using var conn = _db.Create();
         return await conn.QuerySingleOrDefaultAsync<Employee>(
-            $"{SelectSql} WHERE e.OrganizationId=@orgId AND e.Id=@id AND e.IsDeleted=0", new { orgId, id });
+            $"{SelectSql} WHERE e.OrganizationId=@orgId AND e.Id=@id AND e.IsDeleted = false", new { orgId, id });
     }
 
     public async Task<int> CreateAsync(Employee e)
@@ -58,8 +58,8 @@ public class EmployeeRepository : IEmployeeRepository
         using var conn = _db.Create();
         return await conn.ExecuteScalarAsync<int>(@"
             INSERT INTO Employees (OrganizationId, Name, JobTitle, Phone, Email, WorkingHoursJson, IsActive)
-            OUTPUT INSERTED.Id
-            VALUES (@OrganizationId, @Name, @JobTitle, @Phone, @Email, @WorkingHoursJson, @IsActive)", e);
+            VALUES (@OrganizationId, @Name, @JobTitle, @Phone, @Email, @WorkingHoursJson, @IsActive)
+            RETURNING Id", e);
     }
 
     public async Task<bool> UpdateAsync(Employee e)
@@ -67,8 +67,8 @@ public class EmployeeRepository : IEmployeeRepository
         using var conn = _db.Create();
         var rows = await conn.ExecuteAsync(@"
             UPDATE Employees SET Name=@Name, JobTitle=@JobTitle, Phone=@Phone, Email=@Email,
-                WorkingHoursJson=@WorkingHoursJson, IsActive=@IsActive, ModifiedAt=GETUTCDATE()
-            WHERE OrganizationId=@OrganizationId AND Id=@Id AND IsDeleted=0", e);
+                WorkingHoursJson=@WorkingHoursJson, IsActive=@IsActive, ModifiedAt=(now() AT TIME ZONE 'utc')
+            WHERE OrganizationId=@OrganizationId AND Id=@Id AND IsDeleted = false", e);
         return rows > 0;
     }
 
@@ -79,11 +79,11 @@ public class EmployeeRepository : IEmployeeRepository
     {
         using var conn = _db.Create();
         var rows = await conn.ExecuteAsync(@"
-            UPDATE Employees SET IsDeleted=1, IsActive=0, ModifiedAt=GETUTCDATE()
-            WHERE OrganizationId=@orgId AND Id=@id AND IsDeleted=0
+            UPDATE Employees SET IsDeleted = true, IsActive = false, ModifiedAt=(now() AT TIME ZONE 'utc')
+            WHERE OrganizationId=@orgId AND Id=@id AND IsDeleted = false
               AND NOT EXISTS (SELECT 1 FROM Appointments a
-                              WHERE a.OrganizationId=@orgId AND a.EmployeeId=@id AND a.IsDeleted=0
-                                AND a.Status NOT IN ('Cancelled','Missed') AND a.StartAt >= GETUTCDATE())",
+                              WHERE a.OrganizationId=@orgId AND a.EmployeeId=@id AND a.IsDeleted = false
+                                AND a.Status NOT IN ('Cancelled','Missed') AND a.StartAt >= (now() AT TIME ZONE 'utc'))",
             new { orgId, id });
         return rows > 0;
     }
@@ -95,7 +95,7 @@ public class EmployeeRepository : IEmployeeRepository
             SELECT t.*, e.Name AS EmployeeName
             FROM EmployeeTimeOff t
             JOIN Employees e ON e.Id = t.EmployeeId
-            WHERE t.OrganizationId=@orgId AND t.IsDeleted=0 AND e.IsDeleted=0 AND t.EndDate >= @from
+            WHERE t.OrganizationId=@orgId AND t.IsDeleted = false AND e.IsDeleted = false AND t.EndDate >= @from
             ORDER BY t.StartDate, e.Name", new { orgId, from = fromLocalDate.Date });
     }
 
@@ -104,8 +104,8 @@ public class EmployeeRepository : IEmployeeRepository
         using var conn = _db.Create();
         return await conn.ExecuteScalarAsync<int>(@"
             INSERT INTO EmployeeTimeOff (OrganizationId, EmployeeId, StartDate, EndDate, Reason)
-            OUTPUT INSERTED.Id
-            VALUES (@OrganizationId, @EmployeeId, @StartDate, @EndDate, @Reason)",
+            VALUES (@OrganizationId, @EmployeeId, @StartDate, @EndDate, @Reason)
+            RETURNING Id",
             new { t.OrganizationId, t.EmployeeId, StartDate = t.StartDate.Date, EndDate = t.EndDate.Date, t.Reason });
     }
 
@@ -113,7 +113,7 @@ public class EmployeeRepository : IEmployeeRepository
     {
         using var conn = _db.Create();
         await conn.ExecuteAsync(
-            "UPDATE EmployeeTimeOff SET IsDeleted=1 WHERE OrganizationId=@orgId AND Id=@id",
+            "UPDATE EmployeeTimeOff SET IsDeleted = true WHERE OrganizationId=@orgId AND Id=@id",
             new { orgId, id });
     }
 
@@ -122,10 +122,10 @@ public class EmployeeRepository : IEmployeeRepository
         using var conn = _db.Create();
         using var results = await conn.QueryMultipleAsync(@"
             SELECT * FROM Employees
-            WHERE OrganizationId=@orgId AND IsDeleted=0 AND IsActive=1;
+            WHERE OrganizationId=@orgId AND IsDeleted = false AND IsActive = true;
 
             SELECT * FROM EmployeeTimeOff
-            WHERE OrganizationId=@orgId AND IsDeleted=0
+            WHERE OrganizationId=@orgId AND IsDeleted = false
               AND StartDate <= @to AND EndDate >= @from;",
             new { orgId, from = fromLocalDate.Date, to = toLocalDate.Date });
 

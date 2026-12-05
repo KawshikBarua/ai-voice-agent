@@ -28,5 +28,10 @@
     "@types/json-schema": "^7.0.15",
     "@types/node": "^24.13.5",
     "typescript": "^5.9.3"
+  },
+  "overrides": {
+    "@livekit/throws-transformer": {
+      "glob": "^14.0.4"
+    }
   }
 }

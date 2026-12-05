@@ -42,6 +42,35 @@ public class LiveKitController : PlatformControllerBase
         return RedirectToAction(nameof(Index));
     }
 
+    /// <summary>Sets the language model every tenant's agent answers with. Platform-wide and set here
+    /// only: the tenant app neither shows nor changes it. Nothing else on the connection is touched,
+    /// because every other field is sent blank, which the API reads as "keep".</summary>
+    [HttpPost("model")]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> SaveModel(string? llm)
+    {
+        var id = llm?.Trim();
+        if (string.IsNullOrEmpty(id))
+        {
+            Warn("Choose a language model.");
+            return RedirectToAction(nameof(Index));
+        }
+
+        var (ok, message) = await _api.UpdateLiveKitConnectionAsync(new LiveKitConnectionInput { Llm = id });
+        if (ok)
+        {
+            _logger.LogInformation("Super admin {UserId} set the language model to {Model}.", CurrentUserId, id);
+            Notify($"Language model set to {id}. Every call that starts from now uses it; a call already " +
+                   "in progress finishes on the model it started with. Make a test call to hear it.");
+        }
+        else
+        {
+            Warn(message);
+        }
+
+        return RedirectToAction(nameof(Index));
+    }
+
     /// <summary>Sets the tenant's transfer number and the number its AI answers. Both are read-only
     /// in the tenant app: the number dialled decides whose call it is on the shared LiveKit project,
     /// so letting tenants edit it would let one take another's calls.</summary>

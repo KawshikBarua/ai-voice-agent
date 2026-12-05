@@ -55,7 +55,7 @@ public class LandingContentRepository : ILandingContentRepository
                 DirectionalIntensity = @DirectionalIntensity,
                 ContactTitle         = @ContactTitle,
                 ContactSubtitle      = @ContactSubtitle,
-                UpdatedAt            = SYSUTCDATETIME(),
+                UpdatedAt            = (now() AT TIME ZONE 'utc'),
                 UpdatedByUserId      = @UserId
             WHERE Id = @Id
             """,

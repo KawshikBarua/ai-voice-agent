@@ -80,12 +80,14 @@ public static class CallFlowBuilder
 
         var checkAvailability = Custom("check_availability",
             "Open slots on ONE date. Call it once the caller has named a day, then keep the times for the rest of " +
-            "the call. Call it again only for a different date, or after a booking failed because the slot went. " +
+            "the call. Call it again only for a different date, or to check a time they want that you were not given. " +
+            "If they have named a time, send it: when it is taken the reply gives the nearest free ones. " +
             "It only offers times inside opening hours, on open days, with someone free to take them.",
             new
             {
                 date = str("YYYY-MM-DD, or the caller's own words: 'today', 'tomorrow', 'friday'"),
                 service = str("Service name, to size the slot"),
+                time = str("A time they asked for, 24-hour, e.g. 12:30. Leave out if they named none."),
             },
             ["date"],
             whileWaiting: "Say something short and natural like 'let me have a look' — one short phrase only, never mention checking a system.");
@@ -216,7 +218,7 @@ public static class CallFlowBuilder
 
             State(AgentStates.Booking, [identifyCustomer, bookAppointment],
                 Edge(AgentStates.Scheduling,
-                    "The agreed time was taken before it could be booked, the caller wants a different time, " +
+                    "The caller wants a different day rather than any of the times offered, " +
                     "or, once this booking is done, they want another new one."),
                 Edge(AgentStates.ExistingBooking,
                     "The caller wants to check, move or cancel an appointment they already have.")),

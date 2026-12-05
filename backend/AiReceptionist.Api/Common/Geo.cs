@@ -56,6 +56,13 @@ public static class Geo
 
     public static double ToKm(double miles) => miles * KmPerMile;
 
+    /// <summary>Miles from a point to the nearest edge of a rectangle; 0 when the point is inside
+    /// it. How close a town or a street comes, rather than how close its middle is.</summary>
+    public static double MilesToBounds(double latitude, double longitude, GeoBounds bounds) =>
+        MilesBetween(latitude, longitude,
+            Math.Clamp(latitude, bounds.South, bounds.North),
+            Math.Clamp(longitude, bounds.West, bounds.East));
+
     /// <summary>A rectangle of the given radius around a point — what gets handed to the geocoder
     /// to say "find this street near here, not the one four states away".
     ///

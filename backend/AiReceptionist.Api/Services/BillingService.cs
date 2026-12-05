@@ -1426,8 +1426,18 @@ public class BillingService : IBillingService
             // Still counted, and still shown. Minutes an organization has run up before it is on a
             // tier are real, and hiding them until someone subscribes would make the page look
             // broken during exactly the window this platform is being evaluated in.
-            var (openStart, openEnd) = UsageWindows.Current(
-                sub?.CurrentPeriodStart ?? DateTime.UtcNow, BillingCycles.Monthly, DateTime.UtcNow);
+            //
+            // The business's own calendar month — the window the dashboard's stats use for an
+            // account with no plan, so the two never disagree. It used to be anchored on the
+            // subscription row, and an account that signed up and was given a trial has no row:
+            // the anchor fell back to "now", the window started at the moment of asking, and every
+            // call already made fell before it. Minutes read 0 however many calls were taken.
+            var org = await _settings.GetOrganizationAsync(orgId);
+            var tz = TenantTime.Resolve(org?.Timezone);
+            var nowLocal = TenantTime.NowLocal(tz);
+            var monthStartLocal = new DateTime(nowLocal.Year, nowLocal.Month, 1);
+            var openStart = TenantTime.ToUtc(monthStartLocal, tz);
+            var openEnd = TenantTime.ToUtc(monthStartLocal.AddMonths(1), tz);
             var openUsage = await _billing.UnbilledUsageAsync(orgId, openStart);
 
             return new UsageSnapshot

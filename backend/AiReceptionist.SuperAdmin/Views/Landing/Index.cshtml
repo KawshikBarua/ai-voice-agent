@@ -199,7 +199,7 @@
 </form>
 
 <form method="post" asp-action="Reset" style="margin-top:10px;"
-      onsubmit="return confirm('Restore every field on the landing page to the shipped wording and settings?');">
+      data-confirm="Restore every field on the landing page to the shipped wording and settings?" onsubmit="return confirm(this.dataset.confirm);">
     @Html.AntiForgeryToken()
     <button class="btn small danger" type="submit">Restore defaults</button>
 </form>

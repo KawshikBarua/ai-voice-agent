@@ -84,7 +84,9 @@
   --color-on-brand: #ffffff;
 
   --color-accent: #f6edb8;      /* warm promo tint */
-  --color-lavender: #e3e6f8;    /* light lavender list items */
+  /* Named `lavender` for the classes that already use it; the value is a cool blue-grey from
+     the teal family. The violet it used to hold was the one hue on screen unrelated to the brand. */
+  --color-lavender: #e1ecf3;
   --color-mint: #dcedd7;        /* light green chips */
   --color-cream: #f8f0cf;       /* light yellow chips */
   --color-sky: #7ab6f5;         /* chart blue */
@@ -107,7 +109,7 @@
   --color-viz-handled: #1baf7a;     /* answered end-to-end by the AI */
   --color-viz-transferred: #2a78d6; /* handed to a human */
   --color-viz-missed: #eb6834;      /* nobody picked up */
-  --color-viz-revenue: #4a3aa7;     /* revenue — its own chart, so its own hue */
+  --color-viz-revenue: #00768c;     /* revenue — its own chart, in the brand teal */
 
   /* Sequential blue ramp, for the minutes meter and the hour heatmap. */
   --color-viz-fill: #2a78d6;
@@ -121,6 +123,20 @@
 
   --color-grid: #e6eef0;        /* hairline gridlines */
   --color-axis: #d3dfe3;        /* baseline */
+
+  /*
+   * Calendar: one hue per team member, so whose booking it is reads before the words do. Six
+   * well-separated hues, the brand teal first; they repeat for a seventh person, whose name is
+   * always on the block too. `cal-none` is a booking nobody has been assigned.
+   * Each is a stripe and a tint behind ink (see .cal-event), never the colour of small text.
+   */
+  --color-cal-1: #0097b2;
+  --color-cal-2: #2a78d6;
+  --color-cal-3: #eb6834;
+  --color-cal-4: #1baf7a;
+  --color-cal-5: #8b5cf6;
+  --color-cal-6: #d6457a;
+  --color-cal-none: #6b7f88;
 
   --radius-card: 1.5rem;
   --radius-pill: 999px;
@@ -155,7 +171,7 @@ html.dark {
   --color-on-brand: #06232b;
 
   --color-accent: #4a4529;
-  --color-lavender: #272d46;
+  --color-lavender: #1c2f3a;
   --color-mint: #1f3a2c;
   --color-cream: #443a20;
   --color-sky: #4f8fd0;
@@ -169,7 +185,7 @@ html.dark {
   --color-viz-handled: #199e70;
   --color-viz-transferred: #3987e5;
   --color-viz-missed: #d95926;
-  --color-viz-revenue: #9085e9;
+  --color-viz-revenue: #3ec2dc;
 
   --color-viz-fill: #3987e5;
   --color-viz-fill-soft: #1c5cab;
@@ -182,8 +198,66 @@ html.dark {
   --color-grid: #1f2d33;
   --color-axis: #2c3d45;
 
+  --color-cal-1: #3ec2dc;
+  --color-cal-2: #5a9cf0;
+  --color-cal-3: #f07a45;
+  --color-cal-4: #2cc48e;
+  --color-cal-5: #a78bfa;
+  --color-cal-6: #e8679a;
+  --color-cal-none: #8a9ba3;
+
   /* Native form controls, scrollbars and caret follow the theme. */
   color-scheme: dark;
+}
+
+/*
+ * Touch behaviour.
+ *
+ * What separates an installed app from a web page in the hand is mostly what it does not do: no
+ * grey flash on every tap, no double-tap zoom delay, no page that zooms when a field is
+ * focused, no text selection when a button is held, no rubber-band that drags the whole shell.
+ */
+html {
+  -webkit-tap-highlight-color: transparent;
+  -webkit-text-size-adjust: 100%;
+  /* The shell never scrolls; <main> does. This stops a pull at the top from bouncing the page. */
+  overscroll-behavior: none;
+}
+
+a, button, summary, label, select, [role='tab'] {
+  touch-action: manipulation;
+}
+
+button, summary, [role='tab'], nav a {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+@media (pointer: coarse) {
+  /* iOS zooms the page into any field whose text is under 16px and does not zoom back out. */
+  input, select, textarea {
+    font-size: 16px !important;
+  }
+
+  /* A finger needs about 44px. Controls keep their desktop size under a mouse and grow here,
+     so no page has to remember to do it. Checkboxes, radios and sliders are sized by their rows. */
+  #root button,
+  #root [role='tab'],
+  #root summary,
+  #root select,
+  #root input:not([type='checkbox']):not([type='radio']):not([type='range']) {
+    min-height: 44px;
+  }
+  #root [data-dense] button,
+  #root button[data-dense] {
+    min-height: 0;
+  }
+  #root input[type='checkbox'],
+  #root input[type='radio'] {
+    width: 1.25rem;
+    height: 1.25rem;
+  }
 }
 
 body {
@@ -236,3 +310,72 @@ body,
 ::-webkit-scrollbar-track { background: transparent; }
 
 html.dark ::-webkit-scrollbar-thumb { background: #2e434c; }
+
+/*
+ * Calendar bookings.
+ *
+ * A block is tinted with its team member's hue (`--ev`, set inline) and carries a solid stripe of
+ * it down the left edge. The tint is mixed into the card colour rather than laid over it with
+ * opacity, so the grid lines never show through and ink keeps its contrast in both modes.
+ *
+ * State is told by texture, not by a second colour that would fight the team hue:
+ *   confirmed            solid tint
+ *   awaiting confirmation hatched — pencilled in, not yet promised
+ *   completed            quieter, it is history
+ *   cancelled / missed   faded and struck through (only shown when asked for)
+ */
+@layer components {
+  .cal-event {
+    --ev: var(--color-cal-none);
+    background-color: color-mix(in srgb, var(--ev) 16%, var(--color-card));
+    box-shadow: inset 3px 0 0 var(--ev);
+    transition: background-color 0.15s ease, box-shadow 0.15s ease;
+  }
+  .cal-event:hover {
+    background-color: color-mix(in srgb, var(--ev) 24%, var(--color-card));
+  }
+  .cal-event[data-state='tentative'] {
+    background-color: color-mix(in srgb, var(--ev) 7%, var(--color-card));
+    background-image: repeating-linear-gradient(
+      -45deg,
+      color-mix(in srgb, var(--ev) 20%, transparent) 0 1.5px,
+      transparent 1.5px 7px
+    );
+  }
+  .cal-event[data-state='tentative']:hover {
+    background-color: color-mix(in srgb, var(--ev) 14%, var(--color-card));
+  }
+  .cal-event[data-state='done'] {
+    background-color: color-mix(in srgb, var(--ev) 8%, var(--color-card));
+    box-shadow: inset 3px 0 0 color-mix(in srgb, var(--ev) 45%, var(--color-card));
+  }
+  .cal-event[data-state='void'] {
+    background-color: var(--color-panel);
+    box-shadow: inset 3px 0 0 var(--color-line);
+    color: var(--color-muted);
+  }
+  .cal-event[data-state='void'] .cal-event-title {
+    text-decoration: line-through;
+  }
+  .cal-event[aria-expanded='true'] {
+    box-shadow: inset 3px 0 0 var(--ev), 0 0 0 2px var(--color-brand);
+  }
+
+  /* A day the business is shut for a closure: the same cream as the closure banner, hatched. */
+  .cal-closed-day {
+    background-color: color-mix(in srgb, var(--color-cream) 55%, transparent);
+    background-image: repeating-linear-gradient(
+      -45deg,
+      color-mix(in srgb, var(--color-cream) 90%, transparent) 0 1.5px,
+      transparent 1.5px 9px
+    );
+  }
+}
+
+/* Edge and IE draw their own eye button inside a password field, which sat beside the app's
+   Show/Hide toggle so both appeared at once. The app's toggle is the one kept: it works in every
+   browser and says what it does. */
+input[type='password']::-ms-reveal,
+input[type='password']::-ms-clear {
+  display: none;
+}

@@ -72,7 +72,7 @@ else
                 organization's prompt back before you save.
             </p>
             <form method="post" asp-action="Reset" style="margin-top:12px;"
-                  onsubmit="return confirm('Restore every section to the platform default?');">
+                  data-confirm="Restore every section to the platform default?" onsubmit="return confirm(this.dataset.confirm);">
                 @Html.AntiForgeryToken()
                 <button class="btn small danger" type="submit" disabled="@(!Model.IsCustomised)">
                     Restore all defaults

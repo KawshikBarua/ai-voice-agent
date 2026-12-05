@@ -5,8 +5,10 @@ using Microsoft.AspNetCore.Mvc;
 
 namespace AiReceptionist.Api.Controllers;
 
+/// <summary>Blank fields keep what is stored. <paramref name="Llm"/> is the language model every
+/// tenant's agent answers with: one of Shared/AgentLanguageModels.cs.</summary>
 public record PlatformLiveKitConnectionRequest(
-    string? Url, string? ApiKey, string? ApiSecret, string? DefaultVoiceId);
+    string? Url, string? ApiKey, string? ApiSecret, string? DefaultVoiceId, string? Llm = null);
 
 /// <summary>The two numbers only the platform operator may set: the number that routes
 /// inbound calls to this tenant's agent, and the number a cold transfer dials.</summary>
@@ -188,6 +190,10 @@ public class PlatformController : ControllerBase
             apiKeyPreview = Mask(effective.ApiKey),
             apiSecretConfigured = !string.IsNullOrWhiteSpace(effective.ApiSecret),
             defaultVoiceId = effective.DefaultVoiceId,
+            llm = effective.Llm,
+            // Set in appsettings (LiveKit:Stt / LiveKit:Tts), shown in the console for reference.
+            stt = _config["LiveKit:Stt"] ?? "deepgram/nova-3",
+            tts = _config["LiveKit:Tts"] ?? "google/gemini-3.8-flash-lite-tts",
             modifiedAt = effective.ModifiedAt,
             // A key coming from appsettings cannot be rotated from the console, which is worth
             // surfacing rather than leaving the operator to wonder why saving appears to do nothing.
@@ -201,6 +207,22 @@ public class PlatformController : ControllerBase
     public async Task<IActionResult> UpdateLiveKitConnection(PlatformLiveKitConnectionRequest request)
     {
         var existing = await _connection.GetAsync();
+        var llmBefore = (await _connection.GetEffectiveAsync()).Llm;
+
+        // The model only changes when one is asked for. The model already in force is accepted even if
+        // it is not on the list (the bare google/gemini-3-flash of LiveKit:Llm is not), and is left as
+        // it is stored, so saving the console's form unchanged never pins a configuration value.
+        var llm = existing?.Llm;
+        var requestedLlm = request.Llm?.Trim();
+        if (!string.IsNullOrEmpty(requestedLlm) && !requestedLlm.Equals(llmBefore, StringComparison.OrdinalIgnoreCase))
+        {
+            var model = AgentLanguageModels.Find(requestedLlm);
+            if (model is null || model.IsRetiredOn(AgentLanguageModels.Today))
+                return BadRequest(ApiResponse<object>.Fail(
+                    $"{requestedLlm} is not a language model LiveKit Inference serves. Choose one from the list."));
+            llm = model.Id;
+        }
+
         var updated = new Domain.LiveKitConnection
         {
             Url = string.IsNullOrWhiteSpace(request.Url) ? existing?.Url : request.Url.Trim(),
@@ -209,10 +231,16 @@ public class PlatformController : ControllerBase
             ApiKey = string.IsNullOrWhiteSpace(request.ApiKey) ? existing?.ApiKey : request.ApiKey.Trim(),
             ApiSecret = string.IsNullOrWhiteSpace(request.ApiSecret) ? existing?.ApiSecret : request.ApiSecret.Trim(),
             DefaultVoiceId = AgentVoices.Resolve(request.DefaultVoiceId ?? existing?.DefaultVoiceId),
+            Llm = llm,
         };
 
         await _connection.UpsertAsync(updated, userId: null);
         _logger.LogInformation("Platform LiveKit connection updated from the super admin console.");
+
+        var llmAfter = (await _connection.GetEffectiveAsync()).Llm;
+        if (!string.Equals(llmBefore, llmAfter, StringComparison.OrdinalIgnoreCase))
+            _logger.LogInformation("Platform language model changed from {From} to {To} in the super admin console.",
+                llmBefore, llmAfter);
 
         return Ok(ApiResponse<object>.Ok(new
         {
@@ -221,6 +249,7 @@ public class PlatformController : ControllerBase
             apiKeyPreview = Mask(updated.ApiKey),
             apiSecretConfigured = !string.IsNullOrWhiteSpace(updated.ApiSecret),
             defaultVoiceId = updated.DefaultVoiceId,
+            llm = llmAfter,
             keySource = "database",
         }, "LiveKit connection updated. Give the agent worker the same keys if they changed."));
     }
@@ -311,7 +340,7 @@ public class PlatformController : ControllerBase
         {
             await _settings.UpsertAgentConfigAsync(agent);
         }
-        catch (Microsoft.Data.SqlClient.SqlException ex) when (ex.Number is 2601 or 2627)
+        catch (Npgsql.PostgresException ex) when (ex.SqlState == Npgsql.PostgresErrorCodes.UniqueViolation)
         {
             // UX_AgentConfig_PhoneNumber: the check above is a read, so two saves at the same moment
             // can both pass it. The index decides, and this one lost.

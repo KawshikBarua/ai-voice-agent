@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { api, unwrap } from '../api/client'
-import { Card, CardTitle, PageHeader, PillButton, Chip, EmptyState, compactAction } from '../components/ui'
+import { Card, CardTitle, PageHeader, PillButton, Chip, EmptyState, DangerButton, compactAction } from '../components/ui'
 
 const CATEGORIES = ['BusinessInfo', 'FAQ', 'Policy', 'EmergencyRule', 'Custom']
 const CATEGORY_TONES = { BusinessInfo: 'lavender', FAQ: 'mint', Policy: 'cream', EmergencyRule: 'red', Custom: 'dark' }
@@ -92,8 +92,8 @@ export default function KnowledgeBase() {
             next call.
           </p>
 
-          <p className="mb-1.5 text-xs font-semibold text-ink-soft">System prompt</p>
-          <pre className="mb-4 max-h-80 overflow-auto whitespace-pre-wrap rounded-2xl bg-panel p-4 text-xs leading-relaxed text-ink-soft">
+          <p className="mb-1.5 text-xs font-semibold text-ink-soft" style={{display:'none'}}>System prompt</p>
+          <pre className="mb-4 max-h-80 overflow-auto whitespace-pre-wrap rounded-2xl bg-panel p-4 text-xs leading-relaxed text-ink-soft" style={{display:'none'}}>
             {finalPrompt?.prompt ?? 'Loading…'}
           </pre>
 
@@ -122,13 +122,13 @@ export default function KnowledgeBase() {
             onSubmit={(e) => { e.preventDefault(); create.mutate({ ...form, sortOrder: (entries?.length ?? 0) + 1 }) }}
             className="grid gap-3"
           >
-            <select className={input} value={form.category}
+            <select aria-label="Category" className={input} value={form.category}
               onChange={(e) => setForm({ ...form, category: e.target.value })}>
               {CATEGORIES.map((c) => <option key={c}>{c}</option>)}
             </select>
-            <input required placeholder="Title (e.g. 'Do you accept walk-ins?')" className={input} value={form.title}
+            <input required aria-label="Title" placeholder="Title (e.g. 'Do you accept walk-ins?')" className={input} value={form.title}
               onChange={(e) => setForm({ ...form, title: e.target.value })} />
-            <textarea required rows={4} placeholder="Content the AI should know…" className={input} value={form.content}
+            <textarea required rows={4} aria-label="Content" placeholder="Content the AI should know…" className={input} value={form.content}
               onChange={(e) => setForm({ ...form, content: e.target.value })} />
             <div className="flex gap-2">
               <PillButton type="submit" disabled={create.isPending}>Save entry</PillButton>
@@ -143,20 +143,15 @@ export default function KnowledgeBase() {
         {!isLoading && !entries?.length && <EmptyState message="No entries yet. Add FAQs, policies and business info for your AI." />}
         <div className="space-y-3">
           {entries?.map((e) => (
-            <div key={e.id} className="flex items-start gap-4 rounded-2xl bg-panel p-4">
+            <div key={e.id} className="flex items-start gap-3 rounded-2xl bg-panel p-4">
               <div className="min-w-0 flex-1">
-                <div className="mb-1 flex items-center gap-2">
+                <div className="mb-1 flex flex-wrap items-center gap-2">
                   <Chip tone={CATEGORY_TONES[e.category] ?? 'lavender'}>{e.category}</Chip>
                   <p className="text-base font-bold">{e.title}</p>
                 </div>
                 <p className="text-sm text-ink-soft">{e.content}</p>
               </div>
-              <button
-                onClick={() => remove.mutate(e.id)}
-                className="rounded-pill px-3 py-1 text-xs font-semibold text-danger hover:bg-danger-soft"
-              >
-                Delete
-              </button>
+              <DangerButton onConfirm={() => remove.mutate(e.id)}>Delete</DangerButton>
             </div>
           ))}
         </div>

@@ -1,6 +1,7 @@
 using AiReceptionist.Api.Common;
 using AiReceptionist.Api.Domain;
 using Dapper;
+using System.Data;
 
 namespace AiReceptionist.Api.Data.Repositories;
 
@@ -45,6 +46,9 @@ public interface IAppointmentRepository
     Task<int?> TryCreateAsync(Appointment appt, SlotAssignment? assignment = null);
     /// <summary>Atomically checks capacity/conflicts and moves the appointment. Returns false if the new slot is taken.</summary>
     Task<bool> TryRescheduleAsync(int orgId, int id, DateTime startAt, DateTime endAt, SlotAssignment? assignment = null);
+    /// <summary>True only when the customer, and the service and staff user when given, all belong
+    /// to this organization. Ids posted by a client must pass this before they are stored.</summary>
+    Task<bool> ReferencesBelongToOrgAsync(int orgId, int customerId, int? serviceId, int? staffUserId);
     Task UpdateStatusAsync(int orgId, int id, string status);
     Task UpdatePaymentStatusAsync(int orgId, int id, string paymentStatus);
     Task<SidebarCounts> GetSidebarCountsAsync(int orgId);
@@ -73,15 +77,15 @@ public class AppointmentRepository : IAppointmentRepository
         SELECT a.*, c.Name AS CustomerName, c.Phone AS CustomerPhone, s.Name AS ServiceName,
                u.FullName AS StaffName, e.Name AS EmployeeName
         FROM Appointments a
-        JOIN Customers c ON c.Id = a.CustomerId
-        LEFT JOIN Services s ON s.Id = a.ServiceId
-        LEFT JOIN Users u ON u.Id = a.StaffUserId
+        JOIN Customers c ON c.Id = a.CustomerId AND c.OrganizationId = a.OrganizationId
+        LEFT JOIN Services s ON s.Id = a.ServiceId AND s.OrganizationId = a.OrganizationId
+        LEFT JOIN Users u ON u.Id = a.StaffUserId AND u.OrganizationId = a.OrganizationId
         LEFT JOIN Employees e ON e.Id = a.EmployeeId AND e.OrganizationId = a.OrganizationId";
 
     public async Task<PagedResult<Appointment>> ListAsync(int orgId, DateTime? from, DateTime? to, string? status, int page, int pageSize)
     {
         using var conn = _db.Create();
-        var where = "a.OrganizationId = @orgId AND a.IsDeleted = 0";
+        var where = "a.OrganizationId = @orgId AND a.IsDeleted = false";
         if (from.HasValue) where += " AND a.StartAt >= @from";
         if (to.HasValue) where += " AND a.StartAt < @to";
         if (!string.IsNullOrWhiteSpace(status)) where += " AND a.Status = @status";
@@ -99,90 +103,95 @@ public class AppointmentRepository : IAppointmentRepository
     {
         using var conn = _db.Create();
         return await conn.QuerySingleOrDefaultAsync<Appointment>(
-            $"{SelectSql} WHERE a.OrganizationId = @orgId AND a.Id = @id AND a.IsDeleted = 0", new { orgId, id });
+            $"{SelectSql} WHERE a.OrganizationId = @orgId AND a.Id = @id AND a.IsDeleted = false", new { orgId, id });
     }
 
-    // Range locks (UPDLOCK/HOLDLOCK) inside a transaction make check + insert atomic, so two
-    // concurrent AI calls cannot double-book the last free slot.
-    //
+    // Bookings for one organization are taken one at a time: every write that checks capacity
+    // first takes a transaction-scoped advisory lock keyed on the organization, so the check and
+    // the insert see the same picture and two concurrent AI calls cannot both take the last free
+    // slot. (SQL Server did this with UPDLOCK/HOLDLOCK range locks; PostgreSQL has no predicate
+    // locks at READ COMMITTED, and a lock per organization is both simpler and cheaper than
+    // SERIALIZABLE retries.) The lock is released when the transaction ends. Other tenants are
+    // never blocked, and nothing else in the system takes this lock.
+    private const int BookingLockSpace = 0x424F4F4B; // "BOOK" — the two-key advisory lock namespace
+
+    private static Task LockBookingsAsync(IDbConnection conn, int orgId, IDbTransaction tx) =>
+        conn.ExecuteAsync("SELECT pg_advisory_xact_lock(@space, @orgId)",
+            new { space = BookingLockSpace, orgId }, tx);
+
     // This is the pre-roster rule, and still the one used by every organization with no employees
     // on file: capacity is a single number for the whole business
     // (Organizations.MaxConcurrentAppointments — how many chairs, rooms or vans there are).
     private const string SlotIsFreeSql = @"
-        (SELECT COUNT(*) FROM Appointments WITH (UPDLOCK, HOLDLOCK)
-         WHERE OrganizationId = @OrganizationId AND IsDeleted = 0
+        (SELECT COUNT(*) FROM Appointments
+         WHERE OrganizationId = @OrganizationId AND NOT IsDeleted
            AND Status NOT IN ('Cancelled','Missed')
            AND StartAt < @EndAt AND EndAt > @StartAt
            AND (@ExcludeId IS NULL OR Id <> @ExcludeId))
-        < (SELECT ISNULL(MaxConcurrentAppointments, 1) FROM Organizations WHERE Id = @OrganizationId)
+        < (SELECT COALESCE(MaxConcurrentAppointments, 1) FROM Organizations WHERE Id = @OrganizationId)
         AND (@StaffUserId IS NULL OR NOT EXISTS
-            (SELECT 1 FROM Appointments WITH (UPDLOCK, HOLDLOCK)
-             WHERE OrganizationId = @OrganizationId AND IsDeleted = 0
+            (SELECT 1 FROM Appointments
+             WHERE OrganizationId = @OrganizationId AND NOT IsDeleted
                AND Status NOT IN ('Cancelled','Missed') AND StaffUserId = @StaffUserId
                AND StartAt < @EndAt AND EndAt > @StartAt
                AND (@ExcludeId IS NULL OR Id <> @ExcludeId)))";
 
     /// <summary>
-    /// The roster rule, used once the organization has employees. Sets @Chosen to the person the
-    /// booking goes to, or leaves it null when the slot cannot be taken at all.
+    /// The roster rule, used once the organization has employees: CTEs ending in <c>chosen</c>,
+    /// which holds the person the booking goes to, or no row when the slot cannot be taken at all.
+    /// Run under <see cref="LockBookingsAsync"/>, so the answer still holds when the write lands.
     ///
-    /// Two questions are settled here, and both have to be under the same locks as the write:
+    /// Two questions are settled here:
     ///
-    /// 1. Is anyone free? @FreeOnDuty counts the people working the slot with nothing booked
-    ///    across it, and it has to beat @Unassigned — appointments over the slot with nobody
-    ///    named, which each still take up one person. Without that, adding a roster to a tenant
-    ///    who already had bookings would read two employees as three parallel appointments.
-    /// 2. Which of them gets it? The first free candidate in the caller's order of preference.
-    ///    @CandidateOrder carries that order as ',id,id,' so the choice breaks the way the caller
-    ///    meant rather than by whatever the index happens to return first.
+    /// 1. Is anyone free? The people working the slot with nothing booked across it have to
+    ///    outnumber the appointments over the slot with nobody named, which each still take up
+    ///    one person. Without that, adding a roster to a tenant who already had bookings would
+    ///    read two employees as three parallel appointments.
+    /// 2. Which of them gets it? The first free candidate in the caller's order of preference:
+    ///    array_position over @CandidateIds sorts them the way the caller listed them, so the
+    ///    choice breaks the way the caller meant rather than by whatever the index returns first.
     /// </summary>
-    private const string ChooseEmployeeSql = @"
-        DECLARE @Chosen INT, @FreeOnDuty INT, @Unassigned INT;
-
-        SELECT @Unassigned = COUNT(*) FROM Appointments WITH (UPDLOCK, HOLDLOCK)
-        WHERE OrganizationId = @OrganizationId AND IsDeleted = 0
-          AND Status NOT IN ('Cancelled','Missed') AND EmployeeId IS NULL
-          AND StartAt < @EndAt AND EndAt > @StartAt
-          AND (@ExcludeId IS NULL OR Id <> @ExcludeId);
-
-        SELECT @FreeOnDuty = COUNT(*) FROM Employees e
-        WHERE e.OrganizationId = @OrganizationId AND e.IsDeleted = 0 AND e.IsActive = 1
-          AND e.Id IN @OnDutyIds
-          AND NOT EXISTS (SELECT 1 FROM Appointments a WITH (UPDLOCK, HOLDLOCK)
-                          WHERE a.OrganizationId = @OrganizationId AND a.IsDeleted = 0
-                            AND a.Status NOT IN ('Cancelled','Missed') AND a.EmployeeId = e.Id
-                            AND a.StartAt < @EndAt AND a.EndAt > @StartAt
-                            AND (@ExcludeId IS NULL OR a.Id <> @ExcludeId));
-
-        IF @FreeOnDuty > @Unassigned
-        SELECT TOP 1 @Chosen = e.Id FROM Employees e
-        WHERE e.OrganizationId = @OrganizationId AND e.IsDeleted = 0 AND e.IsActive = 1
-          AND e.Id IN @CandidateIds
-          AND NOT EXISTS (SELECT 1 FROM Appointments a WITH (UPDLOCK, HOLDLOCK)
-                          WHERE a.OrganizationId = @OrganizationId AND a.IsDeleted = 0
-                            AND a.Status NOT IN ('Cancelled','Missed') AND a.EmployeeId = e.Id
-                            AND a.StartAt < @EndAt AND a.EndAt > @StartAt
-                            AND (@ExcludeId IS NULL OR a.Id <> @ExcludeId))
-        ORDER BY CHARINDEX(',' + CAST(e.Id AS NVARCHAR(12)) + ',', @CandidateOrder), e.Id;";
-
-    /// <summary>The preference order as ',3,7,'. CHARINDEX against it sorts the candidates the way
-    /// the caller listed them; the commas on both ends stop id 7 matching inside id 17.</summary>
-    private static string OrderKey(IEnumerable<int> ids) => "," + string.Join(",", ids) + ",";
+    private const string ChooseEmployeeCtes = @"
+        unassigned AS (
+            SELECT COUNT(*) AS n FROM Appointments
+            WHERE OrganizationId = @OrganizationId AND NOT IsDeleted
+              AND Status NOT IN ('Cancelled','Missed') AND EmployeeId IS NULL
+              AND StartAt < @EndAt AND EndAt > @StartAt
+              AND (@ExcludeId IS NULL OR Id <> @ExcludeId)
+        ),
+        free AS (
+            SELECT e.Id FROM Employees e
+            WHERE e.OrganizationId = @OrganizationId AND NOT e.IsDeleted AND e.IsActive
+              AND (e.Id = ANY(@OnDutyIds) OR e.Id = ANY(@CandidateIds))
+              AND NOT EXISTS (SELECT 1 FROM Appointments a
+                              WHERE a.OrganizationId = @OrganizationId AND NOT a.IsDeleted
+                                AND a.Status NOT IN ('Cancelled','Missed') AND a.EmployeeId = e.Id
+                                AND a.StartAt < @EndAt AND a.EndAt > @StartAt
+                                AND (@ExcludeId IS NULL OR a.Id <> @ExcludeId))
+        ),
+        chosen AS (
+            SELECT f.Id FROM free f
+            WHERE f.Id = ANY(@CandidateIds)
+              AND (SELECT COUNT(*) FROM free WHERE Id = ANY(@OnDutyIds)) > (SELECT n FROM unassigned)
+            ORDER BY array_position(@CandidateIds::int[], f.Id), f.Id
+            LIMIT 1
+        )";
 
     public async Task<int?> TryCreateAsync(Appointment a, SlotAssignment? assignment = null)
     {
         using var conn = _db.Create();
         conn.Open();
         using var tx = conn.BeginTransaction();
+        await LockBookingsAsync(conn, a.OrganizationId, tx);
 
         int? id;
         if (assignment is null || assignment.OnDutyIds.Count == 0 || assignment.CandidateIds.Count == 0)
         {
             id = await conn.ExecuteScalarAsync<int?>($@"
                 INSERT INTO Appointments (OrganizationId, CustomerId, ServiceId, StaffUserId, EmployeeId, StartAt, EndAt, Status, PaymentStatus, Amount, ServiceAddress, AreaStatus, ServiceLocationJson, IsEmergency, Notes)
-                OUTPUT INSERTED.Id
                 SELECT @OrganizationId, @CustomerId, @ServiceId, @StaffUserId, @EmployeeId, @StartAt, @EndAt, @Status, @PaymentStatus, @Amount, @ServiceAddress, @AreaStatus, @ServiceLocationJson, @IsEmergency, @Notes
-                WHERE {SlotIsFreeSql}",
+                WHERE {SlotIsFreeSql}
+                RETURNING Id",
                 new
                 {
                     a.OrganizationId, a.CustomerId, a.ServiceId, a.StaffUserId, a.EmployeeId, a.StartAt, a.EndAt,
@@ -193,20 +202,19 @@ public class AppointmentRepository : IAppointmentRepository
         else
         {
             var row = await conn.QuerySingleOrDefaultAsync<InsertedAppointment>($@"
-                {ChooseEmployeeSql}
-
+                WITH {ChooseEmployeeCtes}
                 INSERT INTO Appointments (OrganizationId, CustomerId, ServiceId, StaffUserId, EmployeeId, StartAt, EndAt, Status, PaymentStatus, Amount, ServiceAddress, AreaStatus, ServiceLocationJson, IsEmergency, Notes)
-                OUTPUT INSERTED.Id, INSERTED.EmployeeId
-                SELECT @OrganizationId, @CustomerId, @ServiceId, @StaffUserId, @Chosen, @StartAt, @EndAt, @Status, @PaymentStatus, @Amount, @ServiceAddress, @AreaStatus, @ServiceLocationJson, @IsEmergency, @Notes
-                WHERE @Chosen IS NOT NULL;",
+                SELECT @OrganizationId, @CustomerId, @ServiceId, @StaffUserId, c.Id, @StartAt, @EndAt, @Status, @PaymentStatus, @Amount, @ServiceAddress, @AreaStatus, @ServiceLocationJson, @IsEmergency, @Notes
+                FROM chosen c
+                RETURNING Id, EmployeeId",
                 new
                 {
                     a.OrganizationId, a.CustomerId, a.ServiceId, a.StaffUserId, a.StartAt, a.EndAt,
                     a.Status, a.PaymentStatus, a.Amount, a.ServiceAddress, a.AreaStatus, a.ServiceLocationJson, a.IsEmergency, a.Notes,
                     ExcludeId = (int?)null,
-                    OnDutyIds = assignment.OnDutyIds,
-                    CandidateIds = assignment.CandidateIds,
-                    CandidateOrder = OrderKey(assignment.CandidateIds),
+                    // Arrays, not whatever list type the caller built: they travel as int[] parameters.
+                    OnDutyIds = assignment.OnDutyIds.ToArray(),
+                    CandidateIds = assignment.CandidateIds.ToArray(),
                 }, tx);
 
             id = row?.Id;
@@ -230,13 +238,14 @@ public class AppointmentRepository : IAppointmentRepository
         using var conn = _db.Create();
         conn.Open();
         using var tx = conn.BeginTransaction();
+        await LockBookingsAsync(conn, orgId, tx);
 
         int rows;
         if (assignment is null || assignment.OnDutyIds.Count == 0 || assignment.CandidateIds.Count == 0)
         {
             rows = await conn.ExecuteAsync($@"
-                UPDATE Appointments SET StartAt = @StartAt, EndAt = @EndAt, Status = 'Scheduled', ModifiedAt = GETUTCDATE()
-                WHERE OrganizationId = @OrganizationId AND Id = @ExcludeId AND IsDeleted = 0
+                UPDATE Appointments SET StartAt = @StartAt, EndAt = @EndAt, Status = 'Scheduled', ModifiedAt = (now() AT TIME ZONE 'utc')
+                WHERE OrganizationId = @OrganizationId AND Id = @ExcludeId AND NOT IsDeleted
                   AND {SlotIsFreeSql}",
                 new
                 {
@@ -249,18 +258,16 @@ public class AppointmentRepository : IAppointmentRepository
             // The appointment being moved is excluded from every conflict check (@ExcludeId), so
             // it never blocks itself and can always be nudged within the time it already holds.
             rows = await conn.ExecuteAsync($@"
-                {ChooseEmployeeSql}
-
-                UPDATE Appointments SET StartAt = @StartAt, EndAt = @EndAt, EmployeeId = @Chosen,
-                    Status = 'Scheduled', ModifiedAt = GETUTCDATE()
-                WHERE OrganizationId = @OrganizationId AND Id = @ExcludeId AND IsDeleted = 0
-                  AND @Chosen IS NOT NULL;",
+                WITH {ChooseEmployeeCtes}
+                UPDATE Appointments t SET StartAt = @StartAt, EndAt = @EndAt, EmployeeId = c.Id,
+                    Status = 'Scheduled', ModifiedAt = (now() AT TIME ZONE 'utc')
+                FROM chosen c
+                WHERE t.OrganizationId = @OrganizationId AND t.Id = @ExcludeId AND NOT t.IsDeleted",
                 new
                 {
                     OrganizationId = orgId, ExcludeId = (int?)id, StartAt = startAt, EndAt = endAt,
-                    OnDutyIds = assignment.OnDutyIds,
-                    CandidateIds = assignment.CandidateIds,
-                    CandidateOrder = OrderKey(assignment.CandidateIds),
+                    OnDutyIds = assignment.OnDutyIds.ToArray(),
+                    CandidateIds = assignment.CandidateIds.ToArray(),
                 }, tx);
         }
 
@@ -268,12 +275,24 @@ public class AppointmentRepository : IAppointmentRepository
         return rows > 0;
     }
 
+    public async Task<bool> ReferencesBelongToOrgAsync(int orgId, int customerId, int? serviceId, int? staffUserId)
+    {
+        using var conn = _db.Create();
+        return await conn.ExecuteScalarAsync<bool>(@"
+            SELECT EXISTS (SELECT 1 FROM Customers WHERE Id=@customerId AND OrganizationId=@orgId AND IsDeleted = false)
+                AND (@serviceId IS NULL OR EXISTS
+                    (SELECT 1 FROM Services WHERE Id=@serviceId AND OrganizationId=@orgId AND IsDeleted = false))
+                AND (@staffUserId IS NULL OR EXISTS
+                    (SELECT 1 FROM Users WHERE Id=@staffUserId AND OrganizationId=@orgId AND IsDeleted = false))",
+            new { orgId, customerId, serviceId, staffUserId });
+    }
+
     public async Task UpdatePaymentStatusAsync(int orgId, int id, string paymentStatus)
     {
         using var conn = _db.Create();
         await conn.ExecuteAsync(@"
-            UPDATE Appointments SET PaymentStatus=@paymentStatus, ModifiedAt=GETUTCDATE()
-            WHERE OrganizationId=@orgId AND Id=@id AND IsDeleted=0",
+            UPDATE Appointments SET PaymentStatus=@paymentStatus, ModifiedAt=(now() AT TIME ZONE 'utc')
+            WHERE OrganizationId=@orgId AND Id=@id AND IsDeleted = false",
             new { orgId, id, paymentStatus });
     }
 
@@ -294,31 +313,33 @@ public class AppointmentRepository : IAppointmentRepository
         return await conn.QuerySingleAsync<SidebarCounts>(@"
             SELECT
               (SELECT COUNT(*) FROM Appointments
-               WHERE OrganizationId=@orgId AND IsDeleted=0
-                 AND Status = 'Scheduled' AND StartAt >= GETUTCDATE()) AS Appointments,
+               WHERE OrganizationId=@orgId AND IsDeleted = false
+                 AND Status = 'Scheduled' AND StartAt >= (now() AT TIME ZONE 'utc')) AS Appointments,
               (SELECT COUNT(*) FROM CallLogs
-               WHERE OrganizationId=@orgId AND IsDeleted=0 AND Status='Missed') AS Calls,
+               WHERE OrganizationId=@orgId AND IsDeleted = false AND Status='Missed') AS Calls,
               (SELECT COUNT(*) FROM Customers
-               WHERE OrganizationId=@orgId AND IsDeleted=0) AS Customers",
+               WHERE OrganizationId=@orgId AND IsDeleted = false) AS Customers",
             new { orgId });
     }
 
     public async Task UpdateStatusAsync(int orgId, int id, string status)
     {
         using var conn = _db.Create();
+        // One statement: the customer's history moves only if the appointment row was actually
+        // updated (it exists, belongs to this organization and is not deleted).
         await conn.ExecuteAsync(@"
-            UPDATE Appointments SET Status=@status, ModifiedAt=GETUTCDATE()
-            WHERE OrganizationId=@orgId AND Id=@id AND IsDeleted=0;
-
+            WITH changed AS (
+                UPDATE Appointments SET Status=@status, ModifiedAt=(now() AT TIME ZONE 'utc')
+                WHERE OrganizationId=@orgId AND Id=@id AND NOT IsDeleted
+                RETURNING OrganizationId, CustomerId, StartAt
+            )
             -- Completed visits feed returning-customer history (SRS §7)
-            IF @status = 'Completed'
-            UPDATE c SET
+            UPDATE Customers c SET
                 LastVisit = a.StartAt,
-                FirstVisit = ISNULL(c.FirstVisit, a.StartAt),
+                FirstVisit = COALESCE(c.FirstVisit, a.StartAt),
                 TotalVisits = c.TotalVisits + 1
-            FROM Customers c
-            JOIN Appointments a ON a.CustomerId = c.Id
-            WHERE a.OrganizationId=@orgId AND a.Id=@id;",
+            FROM changed a
+            WHERE @status = 'Completed' AND a.CustomerId = c.Id AND a.OrganizationId = c.OrganizationId;",
             new { orgId, id, status });
     }
 }

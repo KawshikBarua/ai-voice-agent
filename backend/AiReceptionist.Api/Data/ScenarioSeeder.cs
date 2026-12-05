@@ -1,7 +1,7 @@
 using AiReceptionist.Api.Domain;
 using AiReceptionist.Shared;
 using Dapper;
-using Microsoft.Data.SqlClient;
+using Npgsql;
 
 namespace AiReceptionist.Api.Data;
 
@@ -58,7 +58,7 @@ public static class ScenarioSeeder
         private const string BusinessName = "Harbor Lane Auto Repair";
         // .test is reserved for testing, so this can never reach a real inbox.
         private const string AdminEmail = "admin@harborlane-auto.test";
-        private const string Password = "HarborLane#Overdue2026";
+        private static string? _newPassword;
 
         private const int DaysSinceRenewalDue = 19;
         private const int GraceDays = 7;
@@ -70,16 +70,20 @@ public static class ScenarioSeeder
 
         public static async Task RunAsync(IConfiguration config, ILogger logger)
         {
-            await using var db = new SqlConnection(config.GetConnectionString("AiDB"));
+            await using var db = new NpgsqlConnection(config.GetConnectionString("AiDB"));
             await db.OpenAsync();
 
             var plan = await MeteredPlanAsync(db);
 
             var orgId = await db.ExecuteScalarAsync<int?>(
-                "SELECT TOP 1 OrganizationId FROM Users WHERE Email=@AdminEmail AND IsDeleted=0",
+                "SELECT OrganizationId FROM Users WHERE lower(Email) = lower(@AdminEmail) AND IsDeleted = false LIMIT 1",
                 new { AdminEmail });
 
             var rebuilt = orgId is not null;
+            // Configured or random; set only when the account is first created.
+            _newPassword = rebuilt ? null
+                : config["Seed:ScenarioPassword"] is { Length: >= 8 } configured ? configured
+                : Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(15)) + "a1!";
             orgId ??= await CreateTenantAsync(db);
 
             // Only the records here are reset. A Stripe subscription a previous run paid for is
@@ -95,7 +99,7 @@ public static class ScenarioSeeder
                     "the Stripe dashboard, or its invoices will be applied to this account again.",
                     stripeSubscription);
 
-            await using var tx = (SqlTransaction)await db.BeginTransactionAsync();
+            await using var tx = (NpgsqlTransaction)await db.BeginTransactionAsync();
             await ClearBillingAsync(db, tx, orgId.Value);
             var timeline = await SeedBillingAsync(db, tx, orgId.Value, plan);
             await tx.CommitAsync();
@@ -116,13 +120,14 @@ public static class ScenarioSeeder
         /// nothing on a plan with no allowance — so the cheapest metered tier published is used,
         /// and the demo Starter tier is created only when there is none.
         /// </summary>
-        private static async Task<Plan> MeteredPlanAsync(SqlConnection db)
+        private static async Task<Plan> MeteredPlanAsync(NpgsqlConnection db)
         {
             const string select = @"
-                SELECT TOP 1 Id, Name, Currency, Amount, BillingCycle, IncludedMinutes, OverageRatePerMinute
+                SELECT Id, Name, Currency, Amount, BillingCycle, IncludedMinutes, OverageRatePerMinute
                 FROM PricingPlans
-                WHERE IsActive = 1 AND IsDeleted = 0 AND IncludedMinutes > 0 AND OverageRatePerMinute > 0
-                ORDER BY CASE WHEN BillingCycle = 'Monthly' THEN 0 ELSE 1 END, Amount, SortOrder, Id";
+                WHERE IsActive = true AND IsDeleted = false AND IncludedMinutes > 0 AND OverageRatePerMinute > 0
+                ORDER BY CASE WHEN BillingCycle = 'Monthly' THEN 0 ELSE 1 END, Amount, SortOrder, Id
+                LIMIT 1";
 
             var plan = await db.QueryFirstOrDefaultAsync<Plan>(select);
             if (plan is not null) return plan;
@@ -132,33 +137,33 @@ public static class ScenarioSeeder
                     (Name, Description, Currency, Amount, BillingCycle, IncludedMinutes,
                      OverageRatePerMinute, SortOrder, IsActive)
                 VALUES ('Starter', 'Demo tier — 500 AI minutes a month.', 'USD', 49.00, 'Monthly',
-                        500, 0.1200, 1, 1);");
+                        500, 0.1200, 1, true);");
             return await db.QueryFirstAsync<Plan>(select);
         }
 
-        private static async Task<int> CreateTenantAsync(SqlConnection db)
+        private static async Task<int> CreateTenantAsync(NpgsqlConnection db)
         {
             var orgId = await db.ExecuteScalarAsync<int>(@"
                 INSERT INTO Organizations
                     (Name, Industry, Address, Phone, Email, Currency, Timezone, BusinessHoursJson,
                      MaxConcurrentAppointments, ProductsEnabled, OnboardingCompleted)
-                OUTPUT INSERTED.Id
                 VALUES (@BusinessName, 'Auto Repair', '42 Harbor Lane, Springfield', '+1 555 010 0142',
                         @AdminEmail, 'USD', 'America/New_York',
                         '{""mon"":""08:00-18:00"",""tue"":""08:00-18:00"",""wed"":""08:00-18:00"",""thu"":""08:00-18:00"",""fri"":""08:00-18:00"",""sat"":""09:00-13:00""}',
-                        3, 0, 1);",
+                        3, false, true)
+                RETURNING Id;",
                 new { BusinessName, AdminEmail });
 
             await db.ExecuteAsync(@"
                 INSERT INTO Users (OrganizationId, FullName, Email, PasswordHash, Role, EmailVerified)
-                VALUES (@orgId, 'Harbor Lane Administrator', @AdminEmail, @hash, @role, 1);",
-                new { orgId, AdminEmail, role = Roles.OrgAdmin, hash = BCrypt.Net.BCrypt.HashPassword(Password) });
+                VALUES (@orgId, 'Harbor Lane Administrator', @AdminEmail, @hash, @role, true);",
+                new { orgId, AdminEmail, role = Roles.OrgAdmin, hash = BCrypt.Net.BCrypt.HashPassword(_newPassword!) });
 
             await db.ExecuteAsync(@"
                 INSERT INTO Services (OrganizationId, Name, Description, DurationMinutes, MinPrice, MaxPrice, IsEmergency) VALUES
-                (@orgId, 'Oil Change', 'Synthetic or conventional oil and filter change.', 45, 49, 99, 0),
-                (@orgId, 'Brake Inspection & Repair', 'Pads, rotors and fluid checked; parts quoted before work starts.', 90, 120, 450, 0),
-                (@orgId, 'Diagnostic Check', 'Warning lights and fault codes read and explained.', 60, 80, 140, 0);
+                (@orgId, 'Oil Change', 'Synthetic or conventional oil and filter change.', 45, 49, 99, false),
+                (@orgId, 'Brake Inspection & Repair', 'Pads, rotors and fluid checked; parts quoted before work starts.', 90, 120, 450, false),
+                (@orgId, 'Diagnostic Check', 'Warning lights and fault codes read and explained.', 60, 80, 140, false);
 
                 INSERT INTO Customers (OrganizationId, Name, Phone) VALUES
                 (@orgId, 'Marcus Reed', '+1 555 010 0151'),
@@ -167,8 +172,8 @@ public static class ScenarioSeeder
 
                 INSERT INTO AgentConfig (OrganizationId, Voice, Language, Greeting, TransferNumber, Enabled, EnabledToolsJson)
                 VALUES (@orgId, 'aura-athena', 'en-US',
-                        N'Thanks for calling Harbor Lane Auto Repair — you''re through to our assistant. How can I help?',
-                        '+1 555 010 0199', 1,
+                        'Thanks for calling Harbor Lane Auto Repair — you''re through to our assistant. How can I help?',
+                        '+1 555 010 0199', true,
                         '[""identify_customer"",""check_availability"",""book_appointment"",""cancel_appointment"",""reschedule_appointment"",""check_appointment""]');",
                 new { orgId });
 
@@ -177,26 +182,26 @@ public static class ScenarioSeeder
 
         /// <summary>Takes the scenario's billing back to nothing, so a re-run is anchored on today
         /// rather than stacked on top of the last one. Only ever this one organization.</summary>
-        private static async Task ClearBillingAsync(SqlConnection db, SqlTransaction tx, int orgId) =>
+        private static async Task ClearBillingAsync(NpgsqlConnection db, NpgsqlTransaction tx, int orgId) =>
             await db.ExecuteAsync(@"
-                DELETE s FROM CallActionSuggestions s
-                JOIN CallLogs cl ON cl.Id = s.CallLogId WHERE cl.OrganizationId = @orgId;
+                DELETE FROM CallActionSuggestions s
+                USING CallLogs cl WHERE cl.Id = s.CallLogId AND cl.OrganizationId = @orgId;
                 DELETE FROM CallLogs WHERE OrganizationId = @orgId;
                 DELETE FROM OrganizationUsagePeriods WHERE OrganizationId = @orgId;
                 DELETE FROM OrganizationPayments WHERE OrganizationId = @orgId;
                 DELETE FROM OrganizationPaymentAttempts WHERE OrganizationId = @orgId;
-                DELETE l FROM OrganizationInvoiceLines l
-                JOIN OrganizationInvoices i ON i.Id = l.InvoiceId WHERE i.OrganizationId = @orgId;
+                DELETE FROM OrganizationInvoiceLines l
+                USING OrganizationInvoices i WHERE i.Id = l.InvoiceId AND i.OrganizationId = @orgId;
                 DELETE FROM OrganizationInvoices WHERE OrganizationId = @orgId;
                 DELETE FROM OrganizationSubscriptions WHERE OrganizationId = @orgId;
                 UPDATE Organizations
-                SET IsActive = 1, SuspendedAt = NULL, SuspendedReason = NULL,
-                    AgentRestricted = 0, AgentRestrictedAt = NULL, AgentRestrictedReason = NULL,
+                SET IsActive = true, SuspendedAt = NULL, SuspendedReason = NULL,
+                    AgentRestricted = false, AgentRestrictedAt = NULL, AgentRestrictedReason = NULL,
                     TrialStartedAt = NULL, TrialEndsAt = NULL
                 WHERE Id = @orgId;",
                 new { orgId }, tx);
 
-        private static async Task<Timeline> SeedBillingAsync(SqlConnection db, SqlTransaction tx,
+        private static async Task<Timeline> SeedBillingAsync(NpgsqlConnection db, NpgsqlTransaction tx,
             int orgId, Plan plan)
         {
             // Whole days, so the dates read cleanly on every screen. The renewal is placed first
@@ -215,7 +220,7 @@ public static class ScenarioSeeder
             var currentMinutes = plan.IncludedMinutes + CurrentPeriodOver;
 
             var customers = (await db.QueryAsync<int>(
-                "SELECT Id FROM Customers WHERE OrganizationId=@orgId AND IsDeleted=0 ORDER BY Id",
+                "SELECT Id FROM Customers WHERE OrganizationId=@orgId AND IsDeleted = false ORDER BY Id",
                 new { orgId }, tx)).ToArray();
 
             // Calls up to each closed period are stamped as counted by it, exactly as the close
@@ -247,7 +252,7 @@ public static class ScenarioSeeder
                      OverageRatePerMinute, PendingOverageMinutes, PendingOverageAmount, Notes)
                 VALUES
                     (@orgId, @Id, @Name, @BillingCycle, @Amount, @Currency, @started,
-                     @firstEnd, @renewalDue, @graceDays, 1, @IncludedMinutes,
+                     @firstEnd, @renewalDue, @graceDays, true, @IncludedMinutes,
                      @OverageRatePerMinute, @overMinutes, @secondOverAmount,
                      'Test scenario: allowance used up, renewal unpaid, past the grace period.');
 
@@ -256,7 +261,7 @@ public static class ScenarioSeeder
                     (OrganizationId, Amount, Currency, PaidAt, PeriodStart, PeriodEnd, Method, Reference, Source)
                 VALUES
                     (@orgId, @Amount, @Currency, @started, @started, @firstEnd, 'BankTransfer', 'SCENARIO-1', @manual),
-                    (@orgId, @Amount, @Currency, DATEADD(day, -1, @firstEnd), @firstEnd, @renewalDue,
+                    (@orgId, @Amount, @Currency, @firstEnd - interval '1 day', @firstEnd, @renewalDue,
                      'BankTransfer', 'SCENARIO-2', @manual);",
                 new
                 {
@@ -277,7 +282,7 @@ public static class ScenarioSeeder
         /// adding up to exactly <paramref name="minutes"/> of talk time. Durations vary, but are
         /// fixed by the call's position so every run produces the same figures.
         /// </summary>
-        private static async Task InsertCallsAsync(SqlConnection db, SqlTransaction tx, int orgId,
+        private static async Task InsertCallsAsync(NpgsqlConnection db, NpgsqlTransaction tx, int orgId,
             int[] customers, DateTime from, DateTime to, int minutes, DateTime? billedPeriodEnd)
         {
             var days = Math.Max(1, (int)(to - from).TotalDays);
@@ -322,7 +327,9 @@ public static class ScenarioSeeder
                 ? $"Overdue scenario rebuilt for {BusinessName} (organization {orgId}), anchored on today."
                 : $"Overdue scenario created: {BusinessName} (organization {orgId}).");
             Console.WriteLine();
-            Console.WriteLine($"  Sign in:  {AdminEmail}   (password in {nameof(ScenarioSeeder)}.cs)");
+            Console.WriteLine(_newPassword is null
+                ? $"  Sign in:  {AdminEmail}   (password unchanged since the account was created)"
+                : $"  Sign in:  {AdminEmail}   password: {_newPassword}");
             Console.WriteLine();
             Console.WriteLine($"  Plan:            {plan.Name}, {plan.Amount:0.00} {c} {plan.BillingCycle.ToLowerInvariant()}, " +
                               $"{plan.IncludedMinutes} min included, {plan.OverageRatePerMinute:0.00##} {c}/min over");

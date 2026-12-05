@@ -1,13 +1,15 @@
 import { Fragment, useState } from 'react'
-import { useInfiniteQuery, useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { keepPreviousData, useInfiniteQuery, useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { AnimatePresence, MotionConfig, motion } from 'framer-motion'
 import { api, unwrap } from '../api/client'
 import {
   Card, Chip, Chevron, Avatar, EmptyState, PageHeader, PillButton,
   tableHead, tableCell, tableScroller,
 } from '../components/ui'
+import ListFilters from '../components/ListFilters'
 import { DESKTOP, useLoadMore, useMediaQuery } from '../lib/hooks'
 import { useBusinessTimeZone } from '../lib/businessTime'
+import { useListFilters } from '../lib/useListFilters'
 import { formatInZone } from '../lib/format'
 
 const PAGE_SIZE = 50
@@ -20,12 +22,14 @@ const tone = (status) => (status === 'Missed' ? 'red' : status === 'Transferred'
  *  transcript, AI summary and recording arrive here, for this one call, when it is opened. */
 function CallDetail({ call, suggestion }) {
   return (
-    <div className="space-y-3">
+    <div className="@container space-y-3">
       {suggestion && <SuggestionCard suggestion={suggestion} />}
       {!call ? (
         <p className="animate-pulse text-xs text-muted" role="status">Loading call…</p>
       ) : (
-        <>
+        // Summary and transcript side by side once the row is wide enough for both, so a long
+        // transcript does not push the summary — the part most people came for — out of view.
+        <div className={`grid gap-3 ${call.summary && call.transcript ? '@3xl:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] @3xl:items-start' : ''}`}>
           {call.summary && (
             <div className="rounded-2xl bg-card p-3.5">
               <p className="mb-1 text-xs font-semibold text-muted">AI Summary</p>
@@ -41,9 +45,9 @@ function CallDetail({ call, suggestion }) {
             <p className="text-xs text-muted">No transcript available for this call.</p>
           )}
           {call.recordingUrl && (
-            <audio controls src={call.recordingUrl} className="w-full" />
+            <audio controls src={call.recordingUrl} className="w-full @3xl:col-span-full" />
           )}
-        </>
+        </div>
       )}
     </div>
   )
@@ -53,12 +57,14 @@ function CallTable({ calls, loading, expanded, onToggle, detail, suggestionByCal
   const timeZone = useBusinessTimeZone()
   return (
     <table className="w-full table-fixed border-separate border-spacing-0 text-left text-sm">
+      {/* Each column has a floor (the widths it needs at 1180px) and grows with the page, so on
+          a wide screen the room is shared out instead of all going to the caller's name. */}
       <colgroup>
         <col />
-        <col className="w-40" />
-        <col className="w-48" />
-        <col className="w-24" />
-        <col className="w-56" />
+        <col className="w-[max(10rem,15%)]" />
+        <col className="w-[max(12rem,18%)]" />
+        <col className="w-[max(6rem,8%)]" />
+        <col className="w-[max(14rem,18%)]" />
         <col className="w-12" />
       </colgroup>
       <thead className="sticky top-0 z-10 bg-panel/90 backdrop-blur">
@@ -161,8 +167,11 @@ function CallCards({ calls, expanded, onToggle, detail, suggestionByCall }) {
               <Avatar name={c.customerName ?? '??'} tone={TONES[c.id % 3]} />
               <div className="min-w-0 flex-1">
                 <p className="truncate text-sm font-bold sm:text-base">{c.customerName ?? c.fromNumber}</p>
+                {/* No year and no seconds of precision the row cannot hold: the full
+                    "Nov 11, 2026, 12:50 PM · 2m 36s" was cut off before the time on a phone. */}
                 <p className="truncate text-xs text-ink-soft">
-                  {formatInZone(c.startedAt, timeZone)} · {dur(c.durationSeconds)}
+                  {formatInZone(c.startedAt, timeZone, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}
+                  {' · '}{dur(c.durationSeconds)}
                 </p>
               </div>
               {/* The status is the one chip that must always be visible; "Action suggested" is
@@ -186,19 +195,26 @@ function CallCards({ calls, expanded, onToggle, detail, suggestionByCall }) {
 export default function Calls() {
   const [expanded, setExpanded] = useState(null)
   const isDesktop = useMediaQuery(DESKTOP)
+  // Search and date range live in the address bar, so a filtered list survives a refresh.
+  const filters = useListFilters()
 
   // Pages are fetched by cursor as the list is scrolled, so the first screen costs the same
   // however long the call history is.
   const list = useInfiniteQuery({
-    queryKey: ['calls', 'list'],
+    queryKey: ['calls', 'list', filters.query],
     queryFn: ({ pageParam, signal }) =>
-      api.get('/calls', { params: { cursor: pageParam ?? undefined, pageSize: PAGE_SIZE }, signal }).then(unwrap),
+      api.get('/calls', {
+        params: { ...filters.query, cursor: pageParam ?? undefined, pageSize: PAGE_SIZE },
+        signal,
+      }).then(unwrap),
+    // Keeps the current rows on screen while a new search loads, instead of blanking the list.
+    placeholderData: keepPreviousData,
     initialPageParam: null,
     getNextPageParam: (last) => last.nextCursor ?? undefined,
     // A call lands here by itself as it ends, so an open page picks it up.
     refetchInterval: 60_000,
   })
-  const { data, isLoading, isError, isFetchingNextPage } = list
+  const { data, isLoading, isError, isPlaceholderData, isFetchingNextPage } = list
   const calls = data?.pages.flatMap((p) => p.items) ?? []
 
   const { data: detail } = useQuery({
@@ -223,19 +239,27 @@ export default function Calls() {
 
   return (
     <MotionConfig reducedMotion="user">
-      <div className="mx-auto max-w-5xl">
+      <div className="w-full">
         <PageHeader title="Calls" />
 
         <Card>
+          <ListFilters filters={filters} noun="calls"
+            placeholder="Search name, phone or email" />
+
           {isError && <EmptyState message="Couldn't load calls. Please try again." />}
           {empty && (
-            <EmptyState message="No calls yet. Calls handled by the AI agent appear here as they end." />
+            <EmptyState message={filters.active
+              ? 'No calls match these filters.'
+              : 'No calls yet. Calls handled by the AI agent appear here as they end.'} />
           )}
           {isLoading && !isDesktop && <EmptyState message="Loading calls…" />}
 
           {/* On a desktop this box is the scroller: the header row sticks to its top and only
               the rows move. On a phone it has no height of its own and the page scrolls. */}
-          <div ref={scrollerRef} className={isDesktop && !empty && !isError ? tableScroller : ''}>
+          <div ref={scrollerRef}
+            className={`transition-opacity duration-200 ${isPlaceholderData ? 'opacity-60' : ''} ${
+              isDesktop && !empty && !isError ? tableScroller : ''
+            }`}>
             {isDesktop
               ? !empty && !isError && <CallTable loading={isLoading} {...rows} />
               : <CallCards {...rows} />}

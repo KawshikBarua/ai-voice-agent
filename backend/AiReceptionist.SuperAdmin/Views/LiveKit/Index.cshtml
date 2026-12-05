@@ -2,6 +2,13 @@
 @{
     ViewData["Title"] = "LiveKit";
     var connection = ViewBag.Connection as LiveKitConnectionStatus;
+    var today = AgentLanguageModels.Today;
+    var availableModels = AgentLanguageModels.Available(today);
+    var currentModelId = connection?.Llm;
+    var currentModel = AgentLanguageModels.Find(currentModelId);
+    // The model in force is always one of the options, even when it is not one that can be chosen now
+    // (not on LiveKit's list, or since retired), so saving without touching the list keeps it.
+    var currentIsOffered = currentModel is not null && availableModels.Contains(currentModel);
 }
 
 <div class="page-head">
@@ -116,9 +123,9 @@
     <div class="card">
         <h2>Agent defaults</h2>
         <p class="sub">The same for every tenant. Not editable per account.</p>
-        <div class="kv"><span>Speech to text</span><span class="mono">deepgram/nova-3</span></div>
-        <div class="kv"><span>Model</span><span class="mono">google/gemini-3-flash</span></div>
-        <div class="kv"><span>Text to speech</span><span class="mono">deepgram/aura-2</span></div>
+        <div class="kv"><span>Speech to text</span><span class="mono">@(connection?.Stt ?? "—")</span></div>
+        <div class="kv"><span>Language model</span><span class="mono">@(currentModelId ?? "—")</span></div>
+        <div class="kv"><span>Text to speech</span><span class="mono">@(connection?.Tts ?? "—")</span></div>
         <div class="kv">
             <span>Voices</span>
             <span style="font-weight:400;text-align:left;">
@@ -127,8 +134,73 @@
         </div>
         <p class="note">
             Tenants choose from these four in their own AI Agent settings; the default voice above
-            is what they start on.
+            is what they start on. The language model is set under Language model and is never shown
+            to tenants.
         </p>
+    </div>
+
+    <div class="card">
+        <h2>Language model</h2>
+        <p class="sub">What every tenant's agent thinks and replies with. Set here only; tenants never see it.</p>
+
+        @if (connection is not null)
+        {
+            <div class="kv">
+                <span>In use now</span>
+                <span>
+                    <span class="mono">@(currentModelId ?? "—")</span>
+                    @if (currentModel is not null)
+                    {
+                        <small style="display:block;">@currentModel.Name</small>
+                    }
+                </span>
+            </div>
+
+            @if (currentModel?.RetiresOn is { } retiresOn)
+            {
+                <div class="banner problem" style="margin-top:12px;">
+                    @if (currentModel.IsRetiredOn(today))
+                    {
+                        <text>LiveKit retired this model on @retiresOn.ToString("d MMM yyyy", System.Globalization.CultureInfo.InvariantCulture).
+                        Calls fall back to the agent's backup model until you choose another.</text>
+                    }
+                    else
+                    {
+                        <text>LiveKit has deprecated this model and retires it on @retiresOn.ToString("d MMM yyyy", System.Globalization.CultureInfo.InvariantCulture).
+                        Choose another before then.</text>
+                    }
+                </div>
+            }
+
+            <form method="post" asp-action="SaveModel" style="margin-top:16px;">
+                @Html.AntiForgeryToken()
+                <div class="field">
+                    <label for="Llm">Model</label>
+                    <select id="Llm" name="Llm">
+                        @if (!currentIsOffered && !string.IsNullOrWhiteSpace(currentModelId))
+                        {
+                            <option value="@currentModelId" selected="selected">@currentModelId (in use now)</option>
+                        }
+                        @foreach (var family in availableModels.GroupBy(m => m.Family))
+                        {
+                            <optgroup label="@family.Key">
+                                @foreach (var choice in family)
+                                {
+                                    <option value="@choice.Id" selected="@(currentIsOffered && choice == currentModel)">@choice.Label</option>
+                                }
+                            </optgroup>
+                        }
+                    </select>
+                    <div class="help">
+                        @availableModels.Count models from LiveKit Inference. Every call that starts after saving
+                        uses the new one, for every tenant; no re-sync or redeploy is needed. Models differ in
+                        speed, price and how reliably they use the booking tools, so make a test call after
+                        changing.
+                    </div>
+                </div>
+                <button class="btn" type="submit">Save model</button>
+            </form>
+        }
     </div>
 </div>
 
@@ -195,7 +267,7 @@
                                     <button class="btn small outline" type="submit">Test call</button>
                                 </form>
                                 <form class="inline" method="post" asp-action="Disconnect" asp-route-orgId="@org.Id"
-                                      onsubmit="return confirm('Disconnect @org.Name?');">
+                                      data-confirm="Disconnect @org.Name?" onsubmit="return confirm(this.dataset.confirm);">
                                     @Html.AntiForgeryToken()
                                     <button class="btn small danger" type="submit">Disconnect</button>
                                 </form>

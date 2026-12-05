@@ -1,0 +1,100 @@
+// What the agent reads from the words of a call: whether a goodbye has been said, whether the caller
+// is actually finished, and what to say while a tool keeps them waiting. Pure functions, so the rules
+// that decide when a call may end can be tested without a phone line.
+
+/** Words that close a call, in what the agent said. */
+export const GOODBYE =
+  /\b(good ?bye|bye( for now)?|take care|have a (great|good|lovely|nice|wonderful)( rest of your)? (day|evening|night|weekend|one))\b/i;
+
+/** Whether these words close the call. */
+export const saidGoodbye = (text: string | undefined): boolean => GOODBYE.test(text ?? '');
+
+/** The caller saying, in so many words, that they have what they need. */
+const CALLER_DONE =
+  /\b(that'?s (all|it|everything)|that('?ll| will) be (all|it)|nothing else|i'?m (good|fine|all set|sorted)|all (set|good|sorted)|good ?bye|bye|cheers|talk (to you )?(later|soon)|have a (good|great|nice|lovely))\b/i;
+
+/** The agent's closing question. */
+const ASKED_ANYTHING_ELSE = /\b(anything else|something else|else i can (help|do)|help (you )?with anything)\b/i;
+
+/** A plain "no" to that question. */
+const DECLINED = /^\s*(no|nope|nah|not really|no thanks|no thank you|no,)\b/i;
+
+/**
+ * Whether the caller has said they are finished, so ending the call now would not cut them off.
+ *
+ * Either they said so outright ("that's all, thanks", "bye"), or they thanked the agent and said
+ * little else ("okay, thank you so much"), or they answered the agent's "anything else?" with a no.
+ * Anything else means they may still be mid-request, and the call stays open.
+ */
+export function callerSoundsFinished(callerWords: string | undefined, agentWords: string | undefined): boolean {
+  const said = (callerWords ?? '').trim();
+  if (!said) return false;
+  if (CALLER_DONE.test(said)) return true;
+  if (/\bthank(s| you)\b/i.test(said) && said.split(/\s+/).length <= 6) return true;
+  return ASKED_ANYTHING_ELSE.test(agentWords ?? '') && DECLINED.test(said);
+}
+
+/** Said when the call ends and the agent's last words were not already a goodbye. */
+export const FAREWELL = 'Thanks for calling. Take care, bye now.';
+
+/** Said before hanging up on a caller who stayed silent after being asked if they were there. */
+export const SILENT_FAREWELL = "I'll let you go for now. Feel free to call back any time. Bye now.";
+
+/** Said once the call can no longer be handled, before it ends. */
+export const TROUBLE_MESSAGE =
+  "Sorry, I'm having trouble on my end and can't help right now. Please call back in a few minutes. Bye for now.";
+
+/** The first phrase in quotes in a line of text: `like 'let me have a look' — one short phrase`. */
+function quotedPhrase(text: string | null | undefined): string | undefined {
+  const match = /(?:^|\s)['‘"“](.+?)['’"”](?=\s|[—–,.;:!?]|$)/.exec(text ?? '');
+  const phrase = match?.[1]?.trim();
+  if (!phrase || phrase.length > 60) return undefined;
+  const sentence = phrase[0]!.toUpperCase() + phrase.slice(1);
+  return /[.!?]$/.test(sentence) ? sentence : `${sentence}.`;
+}
+
+/** A hold line that fits what the tool does, judged from its name. */
+function lineForTool(name: string): string {
+  const n = name.toLowerCase();
+  if (/area|cover|address|postcode|zip/.test(n)) return 'Let me just check we cover that area.';
+  if (/availab|slot|times|free/.test(n)) return "Let me see what we've got.";
+  if (/book|reschedul|cancel|move|change/.test(n)) return 'Bear with me while I sort that out.';
+  if (/appointment|booking/.test(n)) return 'Let me pull that up.';
+  return 'One moment, let me check that for you.';
+}
+
+/**
+ * What the caller hears while a tool runs, one line per wait: the first as the wait begins, then
+ * shorter reassurance if it goes on.
+ *
+ * The first line comes from the tool's own `whileWaiting` text when that gives an example phrase
+ * (the API writes them as "say something like 'let me have a look'"), so the wording stays the
+ * platform's; otherwise it is chosen from the tool's name.
+ */
+export function holdLines(tool: { name: string; whileWaiting?: string | null }): string[] {
+  return [
+    quotedPhrase(tool.whileWaiting) ?? lineForTool(tool.name),
+    "Thanks for bearing with me, it's just coming through.",
+    'Sorry about the wait. Nearly there.',
+  ];
+}
+
+/** The parts of a chat item this module reads. */
+export interface SpokenItem {
+  type: string;
+  role?: string;
+  textContent?: string;
+}
+
+/**
+ * Whether the agent has already said something since the caller last spoke: the model often says
+ * "let me check" itself before calling a tool, and a hold line straight after it would repeat it.
+ */
+export function agentSpokeSinceCaller(items: readonly SpokenItem[]): boolean {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i]!;
+    if (item.type !== 'message' || !item.textContent?.trim()) continue;
+    return item.role === 'assistant';
+  }
+  return false;
+}

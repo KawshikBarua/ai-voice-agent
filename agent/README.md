@@ -107,6 +107,23 @@ public address and `DEFAULT_ORG_ID` left empty.
 LiveKit suggests 4 cores and 8 GB per worker for 10–25 calls at once. Give the worker the machine to itself:
 on a desktop that was busy with other work, calls were left with no agent at as few as three at once.
 
-## Not yet
+## How a call sounds
 
-- Filler lines while slow tools run (`whileWaiting` in the config is not used yet).
+- **Voice.** The API picks the speech model (`LiveKit:Tts`). The default is `deepgram/aura-2`, the
+  cheapest natural voice; speech is the largest cost of a call. `cartesia/sonic-3` costs about 1.5 cents
+  more per call minute and turns on expressive mode, where the agent can sound warm, sorry or pleased;
+  each tenant's voice then maps to a Cartesia voice of the same gender (Athena → Katie, Thalia →
+  Jacqueline, Andromeda → Brooke, Odysseus → Jameson).
+- **While a tool runs.** If a lookup or booking takes more than about a third of a second, the agent says
+  a short hold line ("Let me see what we've got") and, past four seconds, thanks the caller for waiting.
+  The tool's `whileWaiting` phrase is used when it has one. A soft keyboard sound plays underneath
+  while the agent is thinking; `THINKING_SOUND=off` turns it off.
+- **Ending the call.** The agent only hangs up once the caller has said they are done or goodbye, and
+  always says goodbye first. A caller who goes quiet is asked whether they are still there before the
+  call is closed. If the speech or language service fails mid-call, the caller hears an apology instead
+  of silence.
+- **Speed.** Replies are drafted while the caller is finishing (preemptive generation; the draft is only
+  spoken once their turn ends), turn-taking adapts to the caller's pace, and Gemini runs with low
+  reasoning effort. If the language model is slow or down, the agent switches to `BACKUP_LLM` for that reply.
+- **Cost.** The prompt is re-sent on every reply, so it is kept short (`PromptDefaults.cs` in the API),
+  replies are one or two sentences, and a stage change produces one reply rather than two.

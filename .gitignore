@@ -22,3 +22,6 @@ deploy/monsterasp/.publish/
 # IDE
 .vs/
 .idea/
+
+# Local copy of NuGet packages for offline builds (temporary)
+.offline-packages/

@@ -15,6 +15,8 @@ public interface INotificationRepository
     /// skips the devices that asked to be disturbed only when it matters.</summary>
     Task<IEnumerable<PushDevice>> ListTargetsAsync(int orgId, bool urgent);
     Task RemoveDeviceAsync(string endpoint);
+    /// <summary>Removal asked for by a signed-in user: only within their own organization.</summary>
+    Task RemoveOwnDeviceAsync(int orgId, string endpoint);
     Task RemoveDeviceAsync(int orgId, int id);
     Task MarkDeviceNotifiedAsync(IEnumerable<int> ids);
     Task RecordDeviceFailureAsync(int id);
@@ -44,22 +46,23 @@ public class NotificationRepository : INotificationRepository
     {
         using var conn = _db.Create();
         return await conn.ExecuteScalarAsync<int>(@"
-            MERGE PushDevices AS t
-            USING (SELECT @Endpoint AS Endpoint) AS s ON t.Endpoint = s.Endpoint
-            WHEN MATCHED THEN UPDATE SET
-                OrganizationId = @OrganizationId, UserId = @UserId, P256dh = @P256dh, Auth = @Auth,
-                Label = @Label, UrgentOnly = ISNULL(@UrgentOnly, t.UrgentOnly), FailureCount = 0, IsDeleted = 0
-            -- ISNULL here too, not just on the update above. A first enrolment carries no
+            -- COALESCE on the insert too, not just on the update. A first enrolment carries no
             -- preference to keep (there is no row yet), and the column is NOT NULL, so passing the
             -- NULL straight through failed every attempt to register a device.
-            WHEN NOT MATCHED THEN INSERT (OrganizationId, UserId, Endpoint, P256dh, Auth, Label, UrgentOnly)
-                VALUES (@OrganizationId, @UserId, @Endpoint, @P256dh, @Auth, @Label, ISNULL(@UrgentOnly, 0))
-            OUTPUT INSERTED.Id;",
+            -- The endpoint is unique among live devices; a device removed earlier is left as it is
+            -- and the browser enrols as a new one.
+            INSERT INTO PushDevices (OrganizationId, UserId, Endpoint, P256dh, Auth, Label, UrgentOnly)
+            VALUES (@OrganizationId, @UserId, @Endpoint, @P256dh, @Auth, @Label, COALESCE(@UrgentOnly, false))
+            ON CONFLICT (Endpoint) WHERE NOT IsDeleted DO UPDATE SET
+                OrganizationId = EXCLUDED.OrganizationId, UserId = EXCLUDED.UserId,
+                P256dh = EXCLUDED.P256dh, Auth = EXCLUDED.Auth, Label = EXCLUDED.Label,
+                UrgentOnly = COALESCE(@UrgentOnly, PushDevices.UrgentOnly), FailureCount = 0
+            RETURNING Id;",
             new
             {
                 d.OrganizationId, d.UserId, d.Endpoint, d.P256dh, d.Auth, d.Label,
                 // NULL on a refresh (keep what is stored); a real value only when the owner is
-                // actually changing the setting. ISNULL in the MERGE above does the rest.
+                // actually changing the setting. The COALESCEs in the upsert above do the rest.
                 UrgentOnly = urgentOnly,
             });
     }
@@ -69,7 +72,7 @@ public class NotificationRepository : INotificationRepository
         using var conn = _db.Create();
         return await conn.QueryAsync<PushDevice>(@"
             SELECT * FROM PushDevices
-            WHERE OrganizationId = @orgId AND IsDeleted = 0
+            WHERE OrganizationId = @orgId AND IsDeleted = false
               AND (@userId IS NULL OR UserId = @userId)
             ORDER BY CreatedAt DESC", new { orgId, userId });
     }
@@ -79,8 +82,8 @@ public class NotificationRepository : INotificationRepository
         using var conn = _db.Create();
         return await conn.QueryAsync<PushDevice>(@"
             SELECT * FROM PushDevices
-            WHERE OrganizationId = @orgId AND IsDeleted = 0
-              AND (@urgent = 1 OR UrgentOnly = 0)", new { orgId, urgent });
+            WHERE OrganizationId = @orgId AND IsDeleted = false
+              AND (@urgent OR NOT UrgentOnly)", new { orgId, urgent });
     }
 
     // Hard delete, not soft: the subscription is gone at the push service, and the unique index
@@ -89,6 +92,14 @@ public class NotificationRepository : INotificationRepository
     {
         using var conn = _db.Create();
         await conn.ExecuteAsync("DELETE FROM PushDevices WHERE Endpoint = @endpoint", new { endpoint });
+    }
+
+    public async Task RemoveOwnDeviceAsync(int orgId, string endpoint)
+    {
+        using var conn = _db.Create();
+        await conn.ExecuteAsync(
+            "DELETE FROM PushDevices WHERE OrganizationId = @orgId AND Endpoint = @endpoint",
+            new { orgId, endpoint });
     }
 
     public async Task RemoveDeviceAsync(int orgId, int id)
@@ -104,7 +115,7 @@ public class NotificationRepository : INotificationRepository
         if (list.Count == 0) return;
         using var conn = _db.Create();
         await conn.ExecuteAsync(
-            "UPDATE PushDevices SET LastNotifiedAt = GETUTCDATE(), FailureCount = 0 WHERE Id IN @list",
+            "UPDATE PushDevices SET LastNotifiedAt = (now() AT TIME ZONE 'utc'), FailureCount = 0 WHERE Id = ANY(@list)",
             new { list });
     }
 
@@ -120,8 +131,8 @@ public class NotificationRepository : INotificationRepository
         using var conn = _db.Create();
         return await conn.ExecuteScalarAsync<int>(@"
             INSERT INTO Alerts (OrganizationId, Kind, Severity, Title, Body, Url, AppointmentId)
-            OUTPUT INSERTED.Id
-            VALUES (@OrganizationId, @Kind, @Severity, @Title, @Body, @Url, @AppointmentId)", a);
+            VALUES (@OrganizationId, @Kind, @Severity, @Title, @Body, @Url, @AppointmentId)
+            RETURNING Id", a);
     }
 
     private const string SelectAlertSql = @"
@@ -155,7 +166,7 @@ public class NotificationRepository : INotificationRepository
     {
         using var conn = _db.Create();
         var rows = await conn.ExecuteAsync(@"
-            UPDATE Alerts SET AcknowledgedAt = GETUTCDATE(), AcknowledgedByUserId = @userId
+            UPDATE Alerts SET AcknowledgedAt = (now() AT TIME ZONE 'utc'), AcknowledgedByUserId = @userId
             WHERE OrganizationId = @orgId AND Id = @id AND AcknowledgedAt IS NULL",
             new { orgId, id, userId });
         return rows > 0;
@@ -165,7 +176,7 @@ public class NotificationRepository : INotificationRepository
     {
         using var conn = _db.Create();
         return await conn.ExecuteAsync(@"
-            UPDATE Alerts SET AcknowledgedAt = GETUTCDATE(), AcknowledgedByUserId = @userId
+            UPDATE Alerts SET AcknowledgedAt = (now() AT TIME ZONE 'utc'), AcknowledgedByUserId = @userId
             WHERE OrganizationId = @orgId AND AcknowledgedAt IS NULL", new { orgId, userId });
     }
 
@@ -173,24 +184,39 @@ public class NotificationRepository : INotificationRepository
     {
         using var conn = _db.Create();
         await conn.ExecuteAsync(
-            "UPDATE Alerts SET NotifiedCount = NotifiedCount + 1, LastNotifiedAt = GETUTCDATE() WHERE Id = @id",
+            "UPDATE Alerts SET NotifiedCount = NotifiedCount + 1, LastNotifiedAt = (now() AT TIME ZONE 'utc') WHERE Id = @id",
             new { id });
     }
 
     public async Task<IEnumerable<Alert>> ListDueForEscalationAsync(TimeSpan interval, int maxAttempts, int take = 50)
     {
         using var conn = _db.Create();
+        // Claimed, not just listed: LastNotifiedAt is moved on in the same statement that picks the
+        // alerts, and rows another sweep already holds are skipped (FOR UPDATE SKIP LOCKED). Two API processes on
+        // one database — a dev server and a release build, say — would otherwise both re-send the
+        // same alert in the same minute, and the phone would show it twice.
+        //
+        // Measured from CreatedAt until the first delivery has been recorded. An alert is written
+        // before it is pushed, and a sweep landing in that gap used to see "never notified" and
+        // send it a second time, a second or two after the first.
         return await conn.QueryAsync<Alert>(@"
-            SELECT TOP (@take) a.* FROM Alerts a
-            WHERE a.AcknowledgedAt IS NULL AND a.Severity = 'Urgent'
-              AND a.NotifiedCount < @maxAttempts
-              AND (a.LastNotifiedAt IS NULL OR a.LastNotifiedAt < DATEADD(second, -@seconds, GETUTCDATE()))
-              -- Nothing to chase with. Without this the worker would pick the same alert up every
-              -- minute forever for an organization that has never registered a device, delivering
-              -- nothing and saying so in the log each time.
-              AND EXISTS (SELECT 1 FROM PushDevices d
-                          WHERE d.OrganizationId = a.OrganizationId AND d.IsDeleted = 0)
-            ORDER BY a.CreatedAt",
+            WITH due AS (
+                SELECT a.Id FROM Alerts a
+                WHERE a.AcknowledgedAt IS NULL AND a.Severity = 'Urgent'
+                  AND a.NotifiedCount < @maxAttempts
+                  AND COALESCE(a.LastNotifiedAt, a.CreatedAt) < (now() AT TIME ZONE 'utc') - make_interval(secs => @seconds)
+                  -- Nothing to chase with. Without this the worker would pick the same alert up every
+                  -- minute forever for an organization that has never registered a device, delivering
+                  -- nothing and saying so in the log each time.
+                  AND EXISTS (SELECT 1 FROM PushDevices d
+                              WHERE d.OrganizationId = a.OrganizationId AND d.IsDeleted = false)
+                ORDER BY a.CreatedAt
+                LIMIT @take
+                FOR UPDATE OF a SKIP LOCKED)
+            UPDATE Alerts a SET LastNotifiedAt = (now() AT TIME ZONE 'utc')
+            FROM due
+            WHERE a.Id = due.Id
+            RETURNING a.*;",
             new { take, maxAttempts, seconds = (int)interval.TotalSeconds });
     }
 }

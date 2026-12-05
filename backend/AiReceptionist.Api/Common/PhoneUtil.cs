@@ -38,4 +38,21 @@ public static class PhoneUtil
         var normalized = Normalize(phone);
         return E164.IsMatch(normalized) ? normalized : null;
     }
+
+    /// <summary>
+    /// A number as the phone network reports it on a call, in strict E.164 — or null.
+    ///
+    /// LiveKit's own phone numbers report the number dialled without its '+' (sip.trunkPhoneNumber
+    /// "14842950417"), while carrier trunks usually include it. Both name the same number, so a bare
+    /// run of digits is read as already carrying its country code. Anything else goes through
+    /// <see cref="ToE164"/> unchanged, so nothing but '+' and digits ever reaches a lookup.
+    /// </summary>
+    public static string? FromNetwork(string? phone)
+    {
+        if (string.IsNullOrWhiteSpace(phone)) return null;
+        var value = phone.Trim();
+        if (value.StartsWith("tel:", StringComparison.OrdinalIgnoreCase)) value = value[4..];
+        if (value.Length > 0 && value.All(char.IsAsciiDigit)) value = "+" + value;
+        return ToE164(value);
+    }
 }

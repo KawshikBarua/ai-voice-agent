@@ -125,7 +125,7 @@ public class PromptBuilderService : IPromptBuilderService
         sb.AppendLine();
         sb.AppendLine("## Looking things up");
         sb.AppendLine("- Prices, hours, closures, FAQs and policies aren't written here: call lookup_info when asked and answer from it, never from memory. If it has nothing, say you'll get it checked.");
-        sb.AppendLine("- Only offer times check_availability gives back.");
+        sb.AppendLine("- Only offer times a tool gives back: check_availability, or a booking or move that could not be made.");
         var offered = services.Where(s => s.IsAvailable).Select(s => s.Name).ToList();
         if (offered.Count > 0)
             sb.AppendLine($"- Services (book with these exact names): {Index(offered, MaxIndexedServices)}.");

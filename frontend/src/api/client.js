@@ -58,7 +58,7 @@ let refreshing = null
  * refresh's own 401 would replace "Invalid email or password" with a message about a token the
  * user never had.
  */
-const ANONYMOUS_AUTH = ['/auth/login', '/auth/register', '/auth/refresh']
+const ANONYMOUS_AUTH = ['/auth/login', '/auth/register', '/auth/refresh', '/auth/forgot-password', '/auth/complete-reset']
 const isAnonymousAuth = (url = '') => ANONYMOUS_AUTH.some((p) => url.startsWith(p))
 
 /**
@@ -73,10 +73,16 @@ const isAnonymousAuth = (url = '') => ANONYMOUS_AUTH.some((p) => url.startsWith(
  * covers the /api/v1 prefix.
  */
 export const requestRefresh = () => {
-  refreshing ??= api
-    // _isRefresh keeps the 401 handler below off this call: a rejected refresh triggering
-    // another refresh would loop until the browser gave up.
-    .post('/auth/refresh', {}, { _isRefresh: true })
+  // _isRefresh keeps the 401 handler below off this call: a rejected refresh triggering
+  // another refresh would loop until the browser gave up.
+  const attempt = () => api.post('/auth/refresh', {}, { _isRefresh: true })
+  refreshing ??= attempt()
+    // 409: another tab rotated the token at the same moment. Its new cookie is in the jar by
+    // now or very shortly, so one retry picks it up.
+    .catch((error) => {
+      if (error.response?.status !== 409) throw error
+      return new Promise((resolve) => setTimeout(resolve, 500)).then(attempt)
+    })
     .finally(() => { refreshing = null })
   return refreshing
 }

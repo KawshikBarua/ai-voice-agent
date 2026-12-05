@@ -1,3 +1,4 @@
+using System.ComponentModel.DataAnnotations;
 using AiReceptionist.Api.Common;
 using AiReceptionist.Api.Data.Repositories;
 using AiReceptionist.Api.Domain;
@@ -13,7 +14,13 @@ namespace AiReceptionist.Api.Controllers;
 /// that make up a Web Push subscription. <c>UrgentOnly</c> is nullable because the page re-sends
 /// this on every load to keep the keys fresh, and that must not quietly reset a preference the
 /// owner set on this device months ago.</summary>
-public record SubscribeRequest(string Endpoint, string P256dh, string Auth, string? Label, bool? UrgentOnly);
+public record SubscribeRequest(
+    [Required, StringLength(500)] string Endpoint,
+    // Empty on unsubscribe, which identifies the device by its endpoint alone.
+    [StringLength(200)] string P256dh,
+    [StringLength(100)] string Auth,
+    [StringLength(200)] string? Label,
+    bool? UrgentOnly);
 
 /// <summary>
 /// Browser notifications, and the queue of things nobody has looked at yet.
@@ -56,9 +63,8 @@ public class NotificationsController : ControllerBase
 
         // Endpoints are push-service URLs, never our own. Storing anything else would have this
         // server making requests to an address a client chose for it.
-        if (!Uri.TryCreate(request.Endpoint, UriKind.Absolute, out var endpoint) ||
-            endpoint.Scheme != Uri.UriSchemeHttps)
-            return BadRequest(ApiResponse<object>.Fail("A push endpoint must be an https URL."));
+        if (!PublicNetworkGuard.IsAcceptableUrl(request.Endpoint))
+            return BadRequest(ApiResponse<object>.Fail("A push endpoint must be a public https URL."));
 
         var id = await _notifications.UpsertDeviceAsync(new PushDevice
         {
@@ -78,7 +84,7 @@ public class NotificationsController : ControllerBase
     [HttpPost("unsubscribe")]
     public async Task<IActionResult> Unsubscribe(SubscribeRequest request)
     {
-        await _notifications.RemoveDeviceAsync(request.Endpoint);
+        await _notifications.RemoveOwnDeviceAsync(_tenant.OrganizationId, request.Endpoint);
         return Ok(ApiResponse<object>.Ok(new { }, "This device will no longer be notified."));
     }
 
@@ -89,6 +95,7 @@ public class NotificationsController : ControllerBase
         Ok(ApiResponse<IEnumerable<PushDevice>>.Ok(await _notifications.ListDevicesAsync(_tenant.OrganizationId)));
 
     [HttpDelete("devices/{id:int}")]
+    [Authorize(Roles = Roles.Staff)]
     public async Task<IActionResult> RemoveDevice(int id)
     {
         await _notifications.RemoveDeviceAsync(_tenant.OrganizationId, id);
@@ -99,6 +106,7 @@ public class NotificationsController : ControllerBase
     /// notifications and finding out weeks later that they never arrived is the failure worth
     /// designing against.</summary>
     [HttpPost("devices/{id:int}/test")]
+    [Authorize(Roles = Roles.Staff)]
     public async Task<IActionResult> Test(int id)
     {
         // The service says what went wrong, because "switch it off and on again" is the wrong

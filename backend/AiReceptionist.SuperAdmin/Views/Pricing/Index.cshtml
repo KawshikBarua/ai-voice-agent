@@ -86,7 +86,7 @@
                         <td class="num">
                             <a class="btn small outline" asp-action="Index" asp-route-edit="@plan.Id">Edit</a>
                             <form method="post" asp-action="Retire" asp-route-id="@plan.Id" style="display:inline;"
-                                  onsubmit="return confirm('Retire @plan.Name? Organizations already on it keep their price and allowance.');">
+                                  data-confirm="Retire @plan.Name? Organizations already on it keep their price and allowance." onsubmit="return confirm(this.dataset.confirm);">
                                 @Html.AntiForgeryToken()
                                 <button class="btn small danger" type="submit">Retire</button>
                             </form>

@@ -44,8 +44,16 @@ public class LiveKitConnectionRepository : ILiveKitConnectionRepository
     public async Task<LiveKitConnection?> GetAsync()
     {
         using var conn = _db.Create();
-        return await conn.QuerySingleOrDefaultAsync<LiveKitConnection>(
-            "SELECT TOP 1 * FROM LiveKitConnection ORDER BY Id");
+        var row = await conn.QuerySingleOrDefaultAsync<LiveKitConnection>(
+            "SELECT * FROM LiveKitConnection ORDER BY Id LIMIT 1");
+        if (row is null || string.IsNullOrEmpty(row.ApiSecret)) return row;
+
+        row.ApiSecret = SecretProtector.Unprotect(_config, row.ApiSecret);
+        if (row.ApiSecret is null)
+            _logger.LogError(
+                "The stored LiveKit secret cannot be decrypted. Restore the original {Key}, or enter the " +
+                "secret again in the super admin console.", SecretProtector.ConfigKey);
+        return row;
     }
 
     /// <summary>
@@ -83,6 +91,7 @@ public class LiveKitConnectionRepository : ILiveKitConnectionRepository
             ApiKey = Coalesce(row?.ApiKey, _config["LiveKit:ApiKey"]),
             ApiSecret = Coalesce(row?.ApiSecret, _config["LiveKit:ApiSecret"]),
             DefaultVoiceId = Coalesce(row?.DefaultVoiceId, _config["LiveKit:DefaultVoiceId"]),
+            Llm = Coalesce(row?.Llm, _config["LiveKit:Llm"]) ?? AgentLanguageModels.DefaultId,
             ModifiedAt = row?.ModifiedAt,
             ModifiedByUserId = row?.ModifiedByUserId,
         };
@@ -91,17 +100,18 @@ public class LiveKitConnectionRepository : ILiveKitConnectionRepository
     public async Task UpsertAsync(LiveKitConnection c, int? userId)
     {
         using var conn = _db.Create();
-        var id = await conn.ExecuteScalarAsync<int?>("SELECT TOP 1 Id FROM LiveKitConnection ORDER BY Id");
-        var p = new { c.Url, c.ApiKey, c.ApiSecret, c.DefaultVoiceId, userId, id };
+        var id = await conn.ExecuteScalarAsync<int?>("SELECT Id FROM LiveKitConnection ORDER BY Id LIMIT 1");
+        var apiSecret = SecretProtector.Protect(_config, c.ApiSecret);
+        var p = new { c.Url, c.ApiKey, ApiSecret = apiSecret, c.DefaultVoiceId, c.Llm, userId, id };
 
         if (id is null)
             await conn.ExecuteAsync(@"
-                INSERT INTO LiveKitConnection (Url, ApiKey, ApiSecret, DefaultVoiceId, ModifiedAt, ModifiedByUserId)
-                VALUES (@Url, @ApiKey, @ApiSecret, @DefaultVoiceId, GETUTCDATE(), @userId)", p);
+                INSERT INTO LiveKitConnection (Url, ApiKey, ApiSecret, DefaultVoiceId, Llm, ModifiedAt, ModifiedByUserId)
+                VALUES (@Url, @ApiKey, @ApiSecret, @DefaultVoiceId, @Llm, (now() AT TIME ZONE 'utc'), @userId)", p);
         else
             await conn.ExecuteAsync(@"
-                UPDATE LiveKitConnection SET Url=@Url, ApiKey=@ApiKey, ApiSecret=@ApiSecret,
-                    DefaultVoiceId=@DefaultVoiceId, ModifiedAt=GETUTCDATE(), ModifiedByUserId=@userId
+                UPDATE LiveKitConnection SET Url=@Url, ApiKey=@ApiKey, ApiSecret=COALESCE(@ApiSecret, ApiSecret),
+                    DefaultVoiceId=@DefaultVoiceId, Llm=@Llm, ModifiedAt=(now() AT TIME ZONE 'utc'), ModifiedByUserId=@userId
                 WHERE Id=@id", p);
 
         // A rotated key has to take effect at once — this is usually being saved *because* the old

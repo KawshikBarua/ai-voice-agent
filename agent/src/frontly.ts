@@ -64,31 +64,84 @@ function setting(name: string): string {
 
 const apiBase = () => setting('FRONTLY_API_BASE_URL').replace(/\/+$/, '');
 
+/** How long the caller can be kept waiting on one attempt at their call's config. */
+const CONFIG_TIMEOUT_MS = 7_000;
+
+/** A failure this quick is a dropped connection or a tunnel reconnecting, worth one more try; a slow
+ * one has already kept the caller waiting long enough. */
+const QUICK_FAILURE_MS = 3_000;
+
+/**
+ * Whether a 404 is the API's own "nobody has this" rather than something in front of it.
+ *
+ * The API answers a number or organization it does not know with a JSON body. A tunnel whose far end
+ * is offline answers 404 too — ngrok's ERR_NGROK_3200 is an HTML page — and reading that as "no such
+ * number" told real callers the business was not in service whenever the API's PC was asleep.
+ */
+async function isApiNotFound(response: Response): Promise<boolean> {
+  if (response.status !== 404 || response.headers.get('ngrok-error-code')) return false;
+  try {
+    const body: unknown = JSON.parse(await response.text());
+    return typeof body === 'object' && body !== null && !Array.isArray(body);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * One call's config from the API: null when the API says nobody answers it, and an error when the API
+ * could not be reached or refused — which the agent says out loud as an outage, never as "not in
+ * service". A quick failure is tried once more before giving up.
+ */
+async function getConfig(url: string, what: string): Promise<AgentConfig | null> {
+  for (let attempt = 1; ; attempt++) {
+    const started = Date.now();
+    try {
+      const response = await fetch(url, {
+        headers: { 'X-Agent-Key': setting('FRONTLY_AGENT_KEY') },
+        signal: AbortSignal.timeout(CONFIG_TIMEOUT_MS),
+      });
+      if (response.ok) return (await response.json()) as AgentConfig;
+      if (await isApiNotFound(response)) return null;
+      // 4xx other than an API 404 is a refusal (a wrong agent key, a bad number): no retry helps it.
+      const retryable = response.status === 404 || response.status >= 500;
+      const error = new Error(`The Frontly API refused the call config for ${what}: ` +
+        `${response.status} ${response.headers.get('ngrok-error-code') ?? ''}`.trimEnd());
+      if (!retryable) throw Object.assign(error, { final: true });
+      throw error;
+    } catch (error) {
+      if ((error as { final?: boolean }).final || attempt === 2 || Date.now() - started > QUICK_FAILURE_MS) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    }
+  }
+}
+
 /** The call config for an organization; null when it has no connected agent. */
-export async function fetchAgentConfig(orgId: number): Promise<AgentConfig | null> {
-  const response = await fetch(`${apiBase()}/api/v1/voice/agent/${orgId}/config`, {
-    headers: { 'X-Agent-Key': setting('FRONTLY_AGENT_KEY') },
-    signal: AbortSignal.timeout(10_000),
-  });
-  if (response.status === 404) return null;
-  if (!response.ok)
-    throw new Error(`The Frontly API refused the call config for organization ${orgId}: ` +
-      `${response.status} ${await response.text()}`);
-  return (await response.json()) as AgentConfig;
+export function fetchAgentConfig(orgId: number): Promise<AgentConfig | null> {
+  return getConfig(`${apiBase()}/api/v1/voice/agent/${orgId}/config`, `organization ${orgId}`);
 }
 
 /** The call config for a phone call, found by the number the caller dialled; null when no
  * organization with a connected agent has that number. */
-export async function fetchAgentConfigByNumber(dialed: string): Promise<AgentConfig | null> {
-  const response = await fetch(`${apiBase()}/api/v1/voice/agent/by-number/config?to=${encodeURIComponent(dialed)}`, {
-    headers: { 'X-Agent-Key': setting('FRONTLY_AGENT_KEY') },
-    signal: AbortSignal.timeout(10_000),
-  });
-  if (response.status === 404) return null;
-  if (!response.ok)
-    throw new Error(`The Frontly API refused the call config for ${dialed}: ${response.status} ${await response.text()}`);
-  return (await response.json()) as AgentConfig;
+export function fetchAgentConfigByNumber(dialed: string): Promise<AgentConfig | null> {
+  return getConfig(`${apiBase()}/api/v1/voice/agent/by-number/config?to=${encodeURIComponent(dialed)}`, dialed);
 }
+
+/**
+ * The first thing the caller hears. The tenant's greeting word for word; if it ever arrives blank,
+ * a plain one with the business's name rather than silence, so the agent always speaks first.
+ */
+export function openingLine(config: Pick<AgentConfig, 'greeting' | 'organizationName'>): string {
+  const greeting = config.greeting?.trim();
+  if (greeting) return greeting;
+  const business = config.organizationName?.trim();
+  return business ? `Thanks for calling ${business}. How can I help?` : 'Thanks for calling. How can I help?';
+}
+
+/** Said when the call's config cannot be fetched at all: the caller still hears a person-like
+ * answer and a reason to call back, instead of ringing or dead air. */
+export const OUTAGE_MESSAGE =
+  "Thanks for calling. Sorry, we can't take your call right now. Please try again in a few minutes. Goodbye.";
 
 /**
  * The tenant this call is for, and its config. Null when nobody answers it.

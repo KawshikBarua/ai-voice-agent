@@ -8,7 +8,10 @@ namespace AiReceptionist.Api.Data.Repositories;
 
 public interface ICallRepository
 {
-    Task<CursorPage<CallLog>> ListAsync(int orgId, KeysetCursor? after, int pageSize);
+    /// <summary>A page of calls, newest first, narrowed by <paramref name="filter"/>: its range
+    /// applies to when the call started, its search to the caller's number and the linked
+    /// customer's name, phone and email.</summary>
+    Task<CursorPage<CallLog>> ListAsync(int orgId, ListFilter filter, KeysetCursor? after, int pageSize);
     Task<CallLog?> GetAsync(int orgId, int id);
 
     /// <summary>Records a call. Returns 0 when this call is already on record — the existence check
@@ -21,8 +24,13 @@ public interface ICallRepository
     /// Brings a call already on record into line with a later report of it, and says what its duration
     /// was before and after. Null when the call is not on record.
     ///
-    /// The duration is only ever replaced by a real, non-zero length, and never on a call whose minutes
-    /// have already been claimed by a closed billing period: an invoice that has gone out stays exactly
+    /// The duration is only ever replaced by a real, non-zero length that is longer than the one on
+    /// record, and never on a call whose minutes have already been claimed by a closed billing period.
+    /// Longer, because the two reports measure the same call from slightly different moments — the
+    /// agent from when it joined, LiveKit from when the caller did — and whichever happened to arrive
+    /// second used to win, so a call's length (and the bill) depended on network timing. Keeping the
+    /// longer makes it the caller's whole time on the line, whichever order they come in. Closed
+    /// periods, because an invoice that has gone out stays exactly
     /// as it was issued. Such a call is reported through <see cref="CallCorrection.LockedByInvoice"/> so
     /// the difference can be seen and credited by hand rather than silently re-billed.
     /// </summary>
@@ -47,10 +55,34 @@ public class CallRepository : ICallRepository
     //
     // The row here is the summary only. Transcript, Summary and RecordingUrl are left out: a page
     // of fifty full transcripts is megabytes nobody reads, and GetAsync supplies them for the one
-    // call that is opened. What is left is answered entirely from IX_CallLogs_Org_Started.
-    public async Task<CursorPage<CallLog>> ListAsync(int orgId, KeysetCursor? after, int pageSize)
+    // call that is opened. What is left is answered entirely from IX_CallLogs_Org_Started, and
+    // a date range is a narrower seek on the same index.
+    //
+    // A search matches the caller's number and the linked customer's name, phone and email as
+    // text, and — when it reads as part of a phone number — both numbers digit for digit, so
+    // "(555) 010" finds a call from "+15550100151".
+    public async Task<CursorPage<CallLog>> ListAsync(int orgId, ListFilter f, KeysetCursor? after, int pageSize)
     {
+        var where = "cl.OrganizationId = @orgId AND cl.IsDeleted = false";
+        if (f.FromUtc is not null) where += " AND cl.StartedAt >= @from";
+        if (f.BeforeUtc is not null) where += " AND cl.StartedAt < @before";
+        if (f.Pattern is not null)
+        {
+            var text = "cl.FromNumber ILIKE @s OR c.Name ILIKE @s OR c.Phone ILIKE @s OR c.Email ILIKE @s";
+            where += f.PhoneDigitsPattern is null
+                ? $" AND ({text})"
+                : $" AND ({text} OR regexp_replace(cl.FromNumber, '[^0-9]', '', 'g') LIKE @digits" +
+                  " OR regexp_replace(c.Phone, '[^0-9]', '', 'g') LIKE @digits)";
+        }
+        // "<= AND (< OR)" rather than "< OR (= AND <)": the leading comparison is one the index
+        // can seek on.
+        if (after is not null) where += " AND cl.StartedAt <= @at AND (cl.StartedAt < @at OR cl.Id < @id)";
+
         var p = new DynamicParameters();
+        p.Add("s", f.Pattern, System.Data.DbType.String);
+        p.Add("digits", f.PhoneDigitsPattern, System.Data.DbType.String);
+        p.Add("from", f.FromUtc, System.Data.DbType.DateTime2);
+        p.Add("before", f.BeforeUtc, System.Data.DbType.DateTime2);
         p.Add("orgId", orgId);
         // One more than asked for: its presence is what says another page exists.
         p.Add("take", pageSize + 1);
@@ -59,13 +91,13 @@ public class CallRepository : ICallRepository
 
         using var conn = _db.Create();
         var rows = (await conn.QueryAsync<CallLog>($@"
-            SELECT TOP (@take) cl.Id, cl.OrganizationId, cl.CustomerId, cl.FromNumber, cl.Status,
+            SELECT cl.Id, cl.OrganizationId, cl.CustomerId, cl.FromNumber, cl.Status,
                    cl.DurationSeconds, cl.StartedAt, c.Name AS CustomerName
             FROM CallLogs cl
-            LEFT JOIN Customers c ON c.Id = cl.CustomerId
-            WHERE cl.OrganizationId=@orgId AND cl.IsDeleted=0
-            {(after is null ? "" : "AND cl.StartedAt <= @at AND (cl.StartedAt < @at OR cl.Id < @id)")}
-            ORDER BY cl.StartedAt DESC, cl.Id DESC", p)).AsList();
+            LEFT JOIN Customers c ON c.Id = cl.CustomerId AND c.OrganizationId = cl.OrganizationId
+            WHERE {where}
+            ORDER BY cl.StartedAt DESC, cl.Id DESC
+            LIMIT @take", p)).AsList();
 
         var items = rows.Take(pageSize).ToList();
         return new CursorPage<CallLog>
@@ -80,8 +112,8 @@ public class CallRepository : ICallRepository
         using var conn = _db.Create();
         return await conn.QuerySingleOrDefaultAsync<CallLog>(@"
             SELECT cl.*, c.Name AS CustomerName FROM CallLogs cl
-            LEFT JOIN Customers c ON c.Id = cl.CustomerId
-            WHERE cl.OrganizationId=@orgId AND cl.Id=@id AND cl.IsDeleted=0", new { orgId, id });
+            LEFT JOIN Customers c ON c.Id = cl.CustomerId AND c.OrganizationId = cl.OrganizationId
+            WHERE cl.OrganizationId=@orgId AND cl.Id=@id AND cl.IsDeleted = false", new { orgId, id });
     }
 
     public async Task<int> CreateAsync(CallLog call)
@@ -93,13 +125,12 @@ public class CallRepository : ICallRepository
             // call is recorded — the one moment that is known to be right (see DbInitializer).
             return await conn.ExecuteScalarAsync<int>(@"
                 INSERT INTO CallLogs (OrganizationId, CustomerId, ExternalCallId, FromNumber, Direction, Status, DurationSeconds, Transcript, RecordingUrl, Summary, StartedAt, IsTrial)
-                OUTPUT INSERTED.Id
                 SELECT @OrganizationId, @CustomerId, @ExternalCallId, @FromNumber, @Direction, @Status, @DurationSeconds, @Transcript, @RecordingUrl, @Summary, @StartedAt,
-                       CASE WHEN o.TrialEndsAt > @StartedAt AND ISNULL(o.TrialStartedAt, @StartedAt) <= @StartedAt
-                            THEN 1 ELSE 0 END
-                FROM Organizations o WHERE o.Id = @OrganizationId", call);
+                       COALESCE(o.TrialEndsAt > @StartedAt AND COALESCE(o.TrialStartedAt, @StartedAt) <= @StartedAt, false)
+                FROM Organizations o WHERE o.Id = @OrganizationId
+                RETURNING Id", call);
         }
-        catch (Microsoft.Data.SqlClient.SqlException ex) when (ex.Number is 2601 or 2627)
+        catch (Npgsql.PostgresException ex) when (ex.SqlState == Npgsql.PostgresErrorCodes.UniqueViolation)
         {
             // UX_CallLogs_Org_ExternalCallId: another report of the same call got there first. That
             // is the index doing its job, not a fault — the call is on record either way, and the
@@ -113,7 +144,7 @@ public class CallRepository : ICallRepository
         using var conn = _db.Create();
         return await conn.ExecuteScalarAsync<int>(@"
             SELECT COUNT(*) FROM CallLogs
-            WHERE OrganizationId=@orgId AND ExternalCallId=@externalCallId AND IsDeleted=0",
+            WHERE OrganizationId=@orgId AND ExternalCallId=@externalCallId AND IsDeleted = false",
             new { orgId, externalCallId }) > 0;
     }
 
@@ -122,19 +153,26 @@ public class CallRepository : ICallRepository
         if (fresh.CallId is null) return null;
 
         using var conn = _db.Create();
+        // RETURNING only sees the row as written, so the values being replaced are read by the
+        // locking subquery first: FOR UPDATE holds the row from that read to the write, so what is
+        // reported as "previous" is exactly what this statement overwrote.
         return await conn.QuerySingleOrDefaultAsync<CallCorrection>(@"
-            UPDATE CallLogs SET
-                DurationSeconds = CASE WHEN @seconds IS NOT NULL AND BilledPeriodEnd IS NULL
-                                       THEN @seconds ELSE DurationSeconds END,
-                Status       = COALESCE(@status, Status),
-                Transcript   = COALESCE(@transcript, Transcript),
-                RecordingUrl = COALESCE(@recordingUrl, RecordingUrl),
-                Summary      = COALESCE(@summary, Summary)
-            OUTPUT INSERTED.Id AS CallLogId,
-                   DELETED.DurationSeconds AS PreviousSeconds,
-                   INSERTED.DurationSeconds AS CurrentSeconds,
-                   DELETED.BilledPeriodEnd AS BilledPeriodEnd
-            WHERE OrganizationId = @orgId AND ExternalCallId = @callId AND IsDeleted = 0",
+            UPDATE CallLogs c SET
+                DurationSeconds = CASE WHEN @seconds IS NOT NULL AND c.BilledPeriodEnd IS NULL
+                                            AND @seconds > c.DurationSeconds
+                                       THEN @seconds ELSE c.DurationSeconds END,
+                Status       = COALESCE(@status, c.Status),
+                Transcript   = COALESCE(@transcript, c.Transcript),
+                RecordingUrl = COALESCE(@recordingUrl, c.RecordingUrl),
+                Summary      = COALESCE(@summary, c.Summary)
+            FROM (SELECT Id, DurationSeconds, BilledPeriodEnd FROM CallLogs
+                  WHERE OrganizationId = @orgId AND ExternalCallId = @callId AND NOT IsDeleted
+                  FOR UPDATE) old
+            WHERE c.Id = old.Id
+            RETURNING c.Id AS CallLogId,
+                      old.DurationSeconds AS PreviousSeconds,
+                      c.DurationSeconds AS CurrentSeconds,
+                      old.BilledPeriodEnd AS BilledPeriodEnd",
             new
             {
                 orgId,
@@ -167,7 +205,7 @@ public class KnowledgeRepository : IKnowledgeRepository
     {
         using var conn = _db.Create();
         return await conn.QueryAsync<KnowledgeBaseEntry>(
-            "SELECT * FROM KnowledgeBase WHERE OrganizationId=@orgId AND IsDeleted=0 ORDER BY SortOrder, Id", new { orgId });
+            "SELECT * FROM KnowledgeBase WHERE OrganizationId=@orgId AND IsDeleted = false ORDER BY SortOrder, Id", new { orgId });
     }
 
     public async Task<int> CreateAsync(KnowledgeBaseEntry e)
@@ -175,22 +213,22 @@ public class KnowledgeRepository : IKnowledgeRepository
         using var conn = _db.Create();
         return await conn.ExecuteScalarAsync<int>(@"
             INSERT INTO KnowledgeBase (OrganizationId, Category, Title, Content, SortOrder)
-            OUTPUT INSERTED.Id
-            VALUES (@OrganizationId, @Category, @Title, @Content, @SortOrder)", e);
+            VALUES (@OrganizationId, @Category, @Title, @Content, @SortOrder)
+            RETURNING Id", e);
     }
 
     public async Task UpdateAsync(KnowledgeBaseEntry e)
     {
         using var conn = _db.Create();
         await conn.ExecuteAsync(@"
-            UPDATE KnowledgeBase SET Category=@Category, Title=@Title, Content=@Content, SortOrder=@SortOrder, ModifiedAt=GETUTCDATE()
-            WHERE OrganizationId=@OrganizationId AND Id=@Id AND IsDeleted=0", e);
+            UPDATE KnowledgeBase SET Category=@Category, Title=@Title, Content=@Content, SortOrder=@SortOrder, ModifiedAt=(now() AT TIME ZONE 'utc')
+            WHERE OrganizationId=@OrganizationId AND Id=@Id AND IsDeleted = false", e);
     }
 
     public async Task DeleteAsync(int orgId, int id)
     {
         using var conn = _db.Create();
-        await conn.ExecuteAsync("UPDATE KnowledgeBase SET IsDeleted=1 WHERE OrganizationId=@orgId AND Id=@id", new { orgId, id });
+        await conn.ExecuteAsync("UPDATE KnowledgeBase SET IsDeleted = true WHERE OrganizationId=@orgId AND Id=@id", new { orgId, id });
     }
 }
 
@@ -216,23 +254,24 @@ public class HolidayRepository : IHolidayRepository
     {
         using var conn = _db.Create();
         return await conn.QueryAsync<Holiday>(
-            "SELECT * FROM Holidays WHERE OrganizationId=@orgId AND IsDeleted=0 ORDER BY [Date]", new { orgId });
+            "SELECT * FROM Holidays WHERE OrganizationId=@orgId AND IsDeleted = false ORDER BY Date", new { orgId });
     }
 
     public async Task<IEnumerable<Holiday>> ListUpcomingAsync(int orgId, DateTime fromLocalDate, int take = 40)
     {
         using var conn = _db.Create();
         return await conn.QueryAsync<Holiday>(@"
-            SELECT TOP (@take) * FROM Holidays
-            WHERE OrganizationId=@orgId AND IsDeleted=0 AND [Date] >= @from
-            ORDER BY [Date]", new { orgId, from = fromLocalDate.Date, take });
+            SELECT * FROM Holidays
+            WHERE OrganizationId=@orgId AND IsDeleted = false AND Date >= @from
+            ORDER BY Date
+            LIMIT @take", new { orgId, from = fromLocalDate.Date, take });
     }
 
     public async Task<Holiday?> FindAsync(int orgId, DateTime localDate)
     {
         using var conn = _db.Create();
         return await conn.QuerySingleOrDefaultAsync<Holiday>(
-            "SELECT * FROM Holidays WHERE OrganizationId=@orgId AND [Date]=@date AND IsDeleted=0",
+            "SELECT * FROM Holidays WHERE OrganizationId=@orgId AND Date=@date AND IsDeleted = false",
             new { orgId, date = localDate.Date });
     }
 
@@ -242,20 +281,18 @@ public class HolidayRepository : IHolidayRepository
     {
         using var conn = _db.Create();
         return await conn.ExecuteScalarAsync<int>(@"
-            MERGE Holidays AS t
-            USING (SELECT @OrganizationId AS OrganizationId, @Date AS [Date]) AS s
-                ON t.OrganizationId = s.OrganizationId AND t.[Date] = s.[Date] AND t.IsDeleted = 0
-            WHEN MATCHED THEN UPDATE SET Name = @Name
-            WHEN NOT MATCHED THEN INSERT (OrganizationId, [Date], Name)
-                VALUES (@OrganizationId, @Date, @Name)
-            OUTPUT INSERTED.Id;",
+            INSERT INTO Holidays (OrganizationId, Date, Name)
+            VALUES (@OrganizationId, @Date, @Name)
+            ON CONFLICT (OrganizationId, Date) WHERE NOT IsDeleted
+            DO UPDATE SET Name = EXCLUDED.Name
+            RETURNING Id;",
             new { h.OrganizationId, Date = h.Date.Date, h.Name });
     }
 
     public async Task DeleteAsync(int orgId, int id)
     {
         using var conn = _db.Create();
-        await conn.ExecuteAsync("UPDATE Holidays SET IsDeleted=1 WHERE OrganizationId=@orgId AND Id=@id",
+        await conn.ExecuteAsync("UPDATE Holidays SET IsDeleted = true WHERE OrganizationId=@orgId AND Id=@id",
             new { orgId, id });
     }
 }
@@ -309,7 +346,7 @@ public class SettingsRepository : ISettingsRepository
     {
         using var conn = _db.Create();
         return await conn.QuerySingleOrDefaultAsync<Organization>(
-            "SELECT * FROM Organizations WHERE Id=@orgId AND IsDeleted=0", new { orgId });
+            "SELECT * FROM Organizations WHERE Id=@orgId AND IsDeleted = false", new { orgId });
     }
 
     public async Task UpdateOrganizationAsync(Organization org)
@@ -320,7 +357,7 @@ public class SettingsRepository : ISettingsRepository
                 Email=@Email, Currency=@Currency, TaxRate=@TaxRate, Timezone=@Timezone,
                 BusinessHoursJson=@BusinessHoursJson, MaxConcurrentAppointments=@MaxConcurrentAppointments,
                 ProductsEnabled=@ProductsEnabled, OnboardingCompleted=@OnboardingCompleted
-            WHERE Id=@Id AND IsDeleted=0", org);
+            WHERE Id=@Id AND IsDeleted = false", org);
 
         // Business hours and timezone are read by the booking tools mid-call, so this one cannot
         // be left to expire: the agent would keep quoting the old opening times.
@@ -344,7 +381,7 @@ public class SettingsRepository : ISettingsRepository
             SELECT ac.OrganizationId
             FROM AgentConfig ac
             JOIN Organizations o ON o.Id = ac.OrganizationId
-            WHERE ac.AgentId IS NOT NULL AND o.IsDeleted = 0");
+            WHERE ac.AgentId IS NOT NULL AND o.IsDeleted = false");
     }
 
     /// <summary>Returns the organization that claims this number, if any. One LiveKit project serves
@@ -355,12 +392,13 @@ public class SettingsRepository : ISettingsRepository
     {
         using var conn = _db.Create();
         return await conn.ExecuteScalarAsync<int?>(@"
-            SELECT TOP 1 ac.OrganizationId
+            SELECT ac.OrganizationId
             FROM AgentConfig ac
             JOIN Organizations o ON o.Id = ac.OrganizationId
             WHERE ac.PhoneNumber = @phoneNumber
               AND ac.OrganizationId <> @excludeOrgId
-              AND o.IsDeleted = 0",
+              AND o.IsDeleted = false
+            LIMIT 1",
             new { phoneNumber, excludeOrgId });
     }
 
@@ -368,10 +406,9 @@ public class SettingsRepository : ISettingsRepository
     {
         using var conn = _db.Create();
         await conn.ExecuteAsync(@"
-            UPDATE ac SET PhoneNumber = NULL
-            FROM AgentConfig ac
-            JOIN Organizations o ON o.Id = ac.OrganizationId
-            WHERE ac.PhoneNumber = @phoneNumber AND o.IsDeleted = 1", new { phoneNumber });
+            UPDATE AgentConfig ac SET PhoneNumber = NULL
+            FROM Organizations o
+            WHERE o.Id = ac.OrganizationId AND ac.PhoneNumber = @phoneNumber AND o.IsDeleted", new { phoneNumber });
     }
 
     public async Task UpsertAgentConfigAsync(AgentConfig c)
@@ -384,7 +421,7 @@ public class SettingsRepository : ISettingsRepository
         if (string.IsNullOrWhiteSpace(c.Greeting))
         {
             var orgName = await conn.ExecuteScalarAsync<string?>(
-                "SELECT Name FROM Organizations WHERE Id=@OrganizationId AND IsDeleted=0",
+                "SELECT Name FROM Organizations WHERE Id=@OrganizationId AND IsDeleted = false",
                 new { c.OrganizationId });
             c.Greeting = GreetingBuilder.For(orgName);
         }
@@ -394,16 +431,16 @@ public class SettingsRepository : ISettingsRepository
         }
 
         await conn.ExecuteAsync(@"
-            MERGE AgentConfig AS t
-            USING (SELECT @OrganizationId AS OrganizationId) AS s ON t.OrganizationId = s.OrganizationId
-            WHEN MATCHED THEN UPDATE SET Voice=@Voice, Language=@Language, Greeting=@Greeting,
-                TransferNumber=@TransferNumber, AgentId=@AgentId, PhoneNumber=@PhoneNumber,
-                LastSyncedAt=@LastSyncedAt, Enabled=@Enabled,
-                EnabledToolsJson=@EnabledToolsJson, ModifiedAt=GETUTCDATE()
-            WHEN NOT MATCHED THEN INSERT (OrganizationId, Voice, Language, Greeting, TransferNumber,
+            INSERT INTO AgentConfig (OrganizationId, Voice, Language, Greeting, TransferNumber,
                 AgentId, PhoneNumber, LastSyncedAt, Enabled, EnabledToolsJson)
-                VALUES (@OrganizationId, @Voice, @Language, @Greeting, @TransferNumber,
-                @AgentId, @PhoneNumber, @LastSyncedAt, @Enabled, @EnabledToolsJson);", c);
+            VALUES (@OrganizationId, @Voice, @Language, @Greeting, @TransferNumber,
+                @AgentId, @PhoneNumber, @LastSyncedAt, @Enabled, @EnabledToolsJson)
+            ON CONFLICT (OrganizationId) DO UPDATE
+            SET Voice = EXCLUDED.Voice, Language = EXCLUDED.Language, Greeting = EXCLUDED.Greeting,
+                TransferNumber = EXCLUDED.TransferNumber, AgentId = EXCLUDED.AgentId,
+                PhoneNumber = EXCLUDED.PhoneNumber, LastSyncedAt = EXCLUDED.LastSyncedAt,
+                Enabled = EXCLUDED.Enabled, EnabledToolsJson = EXCLUDED.EnabledToolsJson,
+                ModifiedAt = (now() AT TIME ZONE 'utc');", c);
 
         // Connecting, disconnecting or stopping an agent all land here, and every one of them has
         // to be true for the very next call.

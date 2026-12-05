@@ -71,7 +71,8 @@ test('instructions are the general prompt, then the stage prompt, the time, and 
   const agent = createStageAgent(config, 'scheduling', controls);
   assert.equal(agent.instructions,
     `GENERAL\n\nSCHEDULING\n\nIt is now ${config.localTime}.\n\n` +
-    'When the caller has nothing more and you say goodbye, call end_call in that same turn.');
+    'When the caller has nothing more and you say goodbye, call end_call in that same turn. ' +
+    'Only end the call once the caller has said they need nothing else, or has said goodbye.');
 });
 
 test('a stage the config does not have is an error rather than an agent with no prompt', () => {
@@ -82,9 +83,12 @@ test('a handoff moves to the next stage and carries the conversation with it', a
   const triage = createStageAgent(config, 'triage', controls);
   const result = (await triage.toolCtx.functionTools['go_to_scheduling']!.execute({}, runOptions(triage))) as {
     agent: { toolCtx: { functionTools: Record<string, unknown> }; instructions: string };
+    returns?: unknown;
   };
   assert.ok('check_availability' in result.agent.toolCtx.functionTools);
   assert.match(result.agent.instructions, /SCHEDULING/);
+  // Anything returned here is answered by the stage being left, before the new stage answers again.
+  assert.equal(result.returns, undefined);
 });
 
 test('a custom tool posts its request to the Frontly API with the agent key', async () => {
@@ -142,4 +146,67 @@ test('end_call and transfer go through the call controls', async () => {
   await agent.toolCtx.functionTools['end_call']!.execute({}, runOptions(agent));
   assert.equal(ended, before + 1);
   assert.equal(await agent.toolCtx.functionTools['transfer_to_human']!.execute({}, runOptions(agent)), 'transferred to +15550009999');
+});
+
+test('a refused end_call reaches the model as its answer, so the call carries on', async () => {
+  const refusing: CallControls = { ...controls, endCall: () => 'The call stays open.' };
+  const agent = createStageAgent(config, 'triage', refusing);
+  const quiet = console.info;
+  console.info = () => {};
+  try {
+    assert.equal(await agent.toolCtx.functionTools['end_call']!.execute({}, runOptions(agent)), 'The call stays open.');
+  } finally {
+    console.info = quiet;
+  }
+});
+
+test('a slow tool plays a hold line, unless the model already said something itself', async () => {
+  process.env.FRONTLY_API_BASE_URL = 'http://api.test';
+  process.env.FRONTLY_AGENT_KEY = 'k'.repeat(40);
+  globalThis.fetch = async () => new Response('{"result":"ok"}', { status: 200 });
+
+  const run = async (history: { type: string; role: string; textContent: string }[]) => {
+    const said: string[] = [];
+    let timing: unknown;
+    const ctx = {
+      session: {
+        history: { items: history },
+        say: (text: string, options: unknown) => {
+          said.push(text);
+          assert.deepEqual(options, { addToChatCtx: false });
+          return { id: 'speech' };
+        },
+      },
+      // Stands in for the SDK's scheduler: two idle gaps go by while the tool runs.
+      filler: async (source: () => unknown, options: unknown, fn: () => Promise<unknown>) => {
+        timing = options;
+        source();
+        source();
+        return fn();
+      },
+    };
+    const agent = createStageAgent(config, 'triage', controls);
+    const quiet = console.info;
+    console.info = () => {};
+    try {
+      const reply = await agent.toolCtx.functionTools['lookup_info']!.execute(
+        { question: 'hours' },
+        { ctx, toolCallId: 'call-1', abortSignal: new AbortController().signal } as never,
+      );
+      assert.equal(reply, '{"result":"ok"}');
+    } finally {
+      console.info = quiet;
+    }
+    return { said, timing };
+  };
+
+  const fresh = await run([{ type: 'message', role: 'user', textContent: 'What time do you close?' }]);
+  assert.deepEqual(fresh.said, ['One moment, let me check that for you.', "Thanks for bearing with me, it's just coming through."]);
+  assert.deepEqual(fresh.timing, { delay: 350, interval: 4_000, maxSteps: 3 });
+
+  const acknowledged = await run([
+    { type: 'message', role: 'user', textContent: 'What time do you close?' },
+    { type: 'message', role: 'assistant', textContent: 'Let me have a look.' },
+  ]);
+  assert.deepEqual(acknowledged.said, ["Thanks for bearing with me, it's just coming through."]);
 });

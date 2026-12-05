@@ -297,6 +297,8 @@ public class LoginInput
 {
     public string Email { get; set; } = "";
     public string Password { get; set; } = "";
+    /// <summary>The authenticator code, when two-step sign-in is on.</summary>
+    public string? Code { get; set; }
 }
 
 /// <summary>A sign-in credential being issued against an organization — one that already exists,
@@ -335,6 +337,8 @@ public class LiveKitConnectionInput
     /// <summary>Blank means "keep the stored secret", for the same reason.</summary>
     public string? ApiSecret { get; set; }
     public string? DefaultVoiceId { get; set; }
+    /// <summary>The language model for every tenant's agent. Blank keeps the one in force.</summary>
+    public string? Llm { get; set; }
 }
 
 /// <summary>The prompt wording as submitted from the editor. Every section is sent, whether it was

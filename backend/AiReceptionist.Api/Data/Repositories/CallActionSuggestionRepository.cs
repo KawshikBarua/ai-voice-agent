@@ -24,18 +24,19 @@ public class CallActionSuggestionRepository : ICallActionSuggestionRepository
     {
         using var conn = _db.Create();
         return await conn.QueryAsync<CallLog>(@"
-            SELECT TOP (@max) * FROM CallLogs
-            WHERE IsDeleted = 0 AND Status = 'Transferred'
-              AND Transcript IS NOT NULL AND LEN(Transcript) > 0
+            SELECT * FROM CallLogs
+            WHERE IsDeleted = false AND Status = 'Transferred'
+              AND Transcript IS NOT NULL AND rtrim(Transcript) <> ''
               AND IntentProcessedAt IS NULL
-            ORDER BY StartedAt DESC", new { max });
+            ORDER BY StartedAt DESC
+            LIMIT @max", new { max });
     }
 
     public async Task MarkCallProcessedAsync(int orgId, int callLogId)
     {
         using var conn = _db.Create();
         await conn.ExecuteAsync(
-            "UPDATE CallLogs SET IntentProcessedAt = GETUTCDATE() WHERE OrganizationId = @orgId AND Id = @callLogId",
+            "UPDATE CallLogs SET IntentProcessedAt = (now() AT TIME ZONE 'utc') WHERE OrganizationId = @orgId AND Id = @callLogId",
             new { orgId, callLogId });
     }
 
@@ -45,8 +46,8 @@ public class CallActionSuggestionRepository : ICallActionSuggestionRepository
         return await conn.ExecuteScalarAsync<int>(@"
             INSERT INTO CallActionSuggestions
                 (OrganizationId, CallLogId, Action, Confidence, CustomerName, Phone, ServiceName, StartAtLocal, Reasoning)
-            OUTPUT INSERTED.Id
-            VALUES (@OrganizationId, @CallLogId, @Action, @Confidence, @CustomerName, @Phone, @ServiceName, @StartAtLocal, @Reasoning)", s);
+            VALUES (@OrganizationId, @CallLogId, @Action, @Confidence, @CustomerName, @Phone, @ServiceName, @StartAtLocal, @Reasoning)
+            RETURNING Id", s);
     }
 
     public async Task<IEnumerable<CallActionSuggestion>> GetPendingByOrgAsync(int orgId)
@@ -73,7 +74,7 @@ public class CallActionSuggestionRepository : ICallActionSuggestionRepository
         await conn.ExecuteAsync(@"
             UPDATE CallActionSuggestions
             SET Status = @status, ResolvedByUserId = @resolvedByUserId,
-                ResultAppointmentId = @resultAppointmentId, ResolvedAt = GETUTCDATE()
+                ResultAppointmentId = @resultAppointmentId, ResolvedAt = (now() AT TIME ZONE 'utc')
             WHERE OrganizationId = @orgId AND Id = @id",
             new { orgId, id, status, resolvedByUserId, resultAppointmentId });
     }

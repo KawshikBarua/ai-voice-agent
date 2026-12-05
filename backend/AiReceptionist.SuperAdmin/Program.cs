@@ -1,7 +1,22 @@
 using AiReceptionist.SuperAdmin.Data;
 using AiReceptionist.SuperAdmin.Data.Repositories;
+using AiReceptionist.SuperAdmin.Data.Repositories.Interface;
+using AiReceptionist.SuperAdmin.Security;
 using AiReceptionist.SuperAdmin.Services;
 using Microsoft.AspNetCore.Authentication.Cookies;
+using Microsoft.AspNetCore.RateLimiting;
+using System.Threading.RateLimiting;
+
+// `-- totp` prints a new secret for two-step sign-in and exits.
+if (args.Length > 0 && args[0].Equals("totp", StringComparison.OrdinalIgnoreCase))
+{
+    var secret = Totp.NewSecret();
+    Console.WriteLine("1. Add it to your authenticator app (enter a setup key, time based):");
+    Console.WriteLine($"     {secret}");
+    Console.WriteLine("2. Add it to appsettings.Local.json (git-ignored) or the host's settings:");
+    Console.WriteLine($"     \"ConsoleMfa\": {{ \"TotpSecret\": \"{secret}\" }}");
+    return;
+}
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -11,6 +26,7 @@ builder.Configuration.AddJsonFile("appsettings.Local.json", optional: true, relo
 // ---------- Services ----------
 builder.Services.AddControllersWithViews();
 builder.Services.AddHttpContextAccessor();
+builder.Services.AddSingleton<ConsoleMfa>();
 
 builder.Services.AddSingleton<IDbConnectionFactory, DbConnectionFactory>();
 builder.Services.AddScoped<IPlatformAuthRepository, PlatformAuthRepository>();
@@ -18,6 +34,7 @@ builder.Services.AddScoped<IOrganizationRepository, OrganizationRepository>();
 builder.Services.AddScoped<IUserAccountRepository, UserAccountRepository>();
 builder.Services.AddScoped<IBillingRepository, BillingRepository>();
 builder.Services.AddScoped<ILandingContentRepository, LandingContentRepository>();
+builder.Services.AddScoped<IRequestLogReader, RequestLogReader>();
 builder.Services.AddScoped<IBillingService, BillingService>();
 
 // The public marketing site is a separate React app on its own origin, so its browser needs
@@ -95,7 +112,21 @@ builder.Services.AddAuthorizationBuilder()
         .RequireRole("SuperAdmin")
         .Build());
 
+// Password guessing against the operator accounts is throttled per client IP.
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.AddPolicy(AiReceptionist.SuperAdmin.Controllers.AccountController.LoginPolicy, context =>
+        RateLimitPartition.GetFixedWindowLimiter(
+            context.Connection.RemoteIpAddress?.ToString() ?? "anonymous",
+            _ => new FixedWindowRateLimiterOptions { PermitLimit = 10, Window = TimeSpan.FromMinutes(1) }));
+});
+
 var app = builder.Build();
+
+// Reads the secret now, so a malformed one stops the start rather than the first sign-in.
+if (!app.Services.GetRequiredService<ConsoleMfa>().Enabled && !app.Environment.IsDevelopment())
+    app.Logger.LogWarning("SECURITY: two-step sign-in is off. Run `-- totp` and set {Key}.", ConsoleMfa.ConfigKey);
 
 // ---------- Database bootstrap (platform tables inside the existing AiDB) ----------
 try
@@ -105,23 +136,50 @@ try
 catch (Exception ex)
 {
     app.Logger.LogError(ex,
-        "Could not initialize the platform schema. Ensure SQL Server is running, AiDB exists (start " +
-        "AiReceptionist.Api once) and the connection string is correct. The console will start, but " +
-        "database calls will fail until then.");
+        "Could not initialize the database schema. Ensure PostgreSQL is running, the database exists and " +
+        "the connection string is correct. The console will start, but database calls will fail until then.");
 }
 
 // ---------- Pipeline ----------
+// Behind a reverse proxy, list its addresses so rate limits see the real client.
+var proxies = app.Configuration.GetSection("ForwardedHeaders:KnownProxies").Get<string[]>() ?? [];
+if (proxies.Length > 0)
+{
+    var forwarded = new Microsoft.AspNetCore.Builder.ForwardedHeadersOptions
+    {
+        ForwardedHeaders = Microsoft.AspNetCore.HttpOverrides.ForwardedHeaders.XForwardedFor |
+                           Microsoft.AspNetCore.HttpOverrides.ForwardedHeaders.XForwardedProto,
+    };
+    forwarded.KnownIPNetworks.Clear();
+    forwarded.KnownProxies.Clear();
+    foreach (var proxy in proxies)
+        forwarded.KnownProxies.Add(System.Net.IPAddress.Parse(proxy));
+    app.UseForwardedHeaders(forwarded);
+}
+
 if (!app.Environment.IsDevelopment())
 {
     app.UseExceptionHandler("/home/error");
     app.UseHsts();
 }
 
+app.Use((context, next) =>
+{
+    var headers = context.Response.Headers;
+    headers.XContentTypeOptions = "nosniff";
+    headers.XFrameOptions = "DENY";
+    headers["Referrer-Policy"] = "same-origin";
+    // The views use small inline scripts, so script sources are not restricted here.
+    headers.ContentSecurityPolicy = "object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+    return next();
+});
+
 app.UseStaticFiles();
 app.UseRouting();
 // Must sit between routing and authorization so the preflight and the actual cross-origin GET
 // both carry the policy's headers.
 app.UseCors();
+app.UseRateLimiter();
 app.UseAuthentication();
 app.UseAuthorization();
 

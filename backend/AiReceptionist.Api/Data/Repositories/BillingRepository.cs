@@ -259,7 +259,7 @@ public class BillingRepository : IBillingRepository
         // they used has to be complete, whether or not anyone ends up collecting for it.
         var rows = await conn.QueryAsync<SubscriptionRecord>($@"
             SELECT {SubscriptionColumns} FROM OrganizationSubscriptions s
-            WHERE EXISTS (SELECT 1 FROM Organizations o WHERE o.Id = s.OrganizationId AND o.IsDeleted = 0)");
+            WHERE EXISTS (SELECT 1 FROM Organizations o WHERE o.Id = s.OrganizationId AND o.IsDeleted = false)");
         return rows.ToList();
     }
 
@@ -274,18 +274,15 @@ public class BillingRepository : IBillingRepository
         // The row it creates carries no plan (see SubscriptionRecord.HasPlan): it is a place to
         // hold the linkage until Checkout completes and the real tier is applied over it.
         await conn.ExecuteAsync(@"
-            UPDATE OrganizationSubscriptions
-            SET StripeCustomerId = @stripeCustomerId, ModifiedAt = GETUTCDATE()
-            WHERE OrganizationId = @orgId;
-
-            IF @@ROWCOUNT = 0
             INSERT INTO OrganizationSubscriptions
                 (OrganizationId, PlanName, BillingCycle, Amount, Currency, StartedAt,
                  CurrentPeriodStart, CurrentPeriodEnd, IncludedMinutes, OverageRatePerMinute,
                  StripeCustomerId, ModifiedAt)
-            SELECT @orgId, 'No plan', @cycle, 0, ISNULL(o.Currency, 'USD'), GETUTCDATE(),
-                   GETUTCDATE(), GETUTCDATE(), 0, 0, @stripeCustomerId, GETUTCDATE()
-            FROM Organizations o WHERE o.Id = @orgId;",
+            SELECT @orgId, 'No plan', @cycle, 0, COALESCE(o.Currency, 'USD'), (now() AT TIME ZONE 'utc'),
+                   (now() AT TIME ZONE 'utc'), (now() AT TIME ZONE 'utc'), 0, 0, @stripeCustomerId, (now() AT TIME ZONE 'utc')
+            FROM Organizations o WHERE o.Id = @orgId
+            ON CONFLICT (OrganizationId) DO UPDATE
+            SET StripeCustomerId = EXCLUDED.StripeCustomerId, ModifiedAt = EXCLUDED.ModifiedAt;",
             new { orgId, stripeCustomerId, cycle = BillingCycles.Monthly });
     }
 
@@ -294,7 +291,7 @@ public class BillingRepository : IBillingRepository
         using var conn = _db.Create();
         await conn.ExecuteAsync(@"
             UPDATE OrganizationSubscriptions
-            SET StripeSubscriptionId = @stripeSubscriptionId, StripeStatus = @status, ModifiedAt = GETUTCDATE()
+            SET StripeSubscriptionId = @stripeSubscriptionId, StripeStatus = @status, ModifiedAt = (now() AT TIME ZONE 'utc')
             WHERE OrganizationId = @orgId",
             new { orgId, stripeSubscriptionId, status });
     }
@@ -312,7 +309,7 @@ public class BillingRepository : IBillingRepository
         using var conn = _db.Create();
         await conn.ExecuteAsync(@"
             UPDATE OrganizationSubscriptions
-            SET CurrentPeriodStart = @newPeriodStart, CurrentPeriodEnd = @newPeriodEnd, ModifiedAt = GETUTCDATE()
+            SET CurrentPeriodStart = @newPeriodStart, CurrentPeriodEnd = @newPeriodEnd, ModifiedAt = (now() AT TIME ZONE 'utc')
             WHERE OrganizationId = @orgId",
             new { orgId, newPeriodStart, newPeriodEnd });
     }
@@ -322,7 +319,7 @@ public class BillingRepository : IBillingRepository
         using var conn = _db.Create();
         await conn.ExecuteAsync(@"
             UPDATE OrganizationSubscriptions
-            SET UsageCycleAnchor = @anchor, ModifiedAt = GETUTCDATE()
+            SET UsageCycleAnchor = @anchor, ModifiedAt = (now() AT TIME ZONE 'utc')
             WHERE OrganizationId = @orgId",
             new { orgId, anchor });
     }
@@ -363,7 +360,7 @@ public class BillingRepository : IBillingRepository
         // filed re-runs, claims nothing new, and still returns the total it was going to file.
         var minutes = await conn.ExecuteScalarAsync<int>($@"
             SELECT {BillingSchema.MinutesExpression} FROM CallLogs
-            WHERE OrganizationId = @orgId AND IsDeleted = 0
+            WHERE OrganizationId = @orgId AND IsDeleted = false
               AND BilledPeriodEnd = @periodEndUtc",
             new { orgId, periodEndUtc }, tx);
 
@@ -382,23 +379,23 @@ public class BillingRepository : IBillingRepository
     public async Task<bool> TryAddUsagePeriodAsync(UsagePeriod p)
     {
         using var conn = _db.Create();
-        // The guard makes the common case cheap; the unique index is what actually holds if two
-        // closes race (the worker and a webhook arriving at the same moment).
+        // The unique index on (OrganizationId, PeriodEnd) is what holds if two closes race (the
+        // worker and a webhook arriving at the same moment); ON CONFLICT turns losing into "nothing
+        // inserted" instead of an error.
         try
         {
             var inserted = await conn.ExecuteAsync(@"
-                IF NOT EXISTS (SELECT 1 FROM OrganizationUsagePeriods
-                               WHERE OrganizationId = @OrganizationId AND PeriodEnd = @PeriodEnd)
                 INSERT INTO OrganizationUsagePeriods
                     (OrganizationId, PeriodStart, PeriodEnd, PlanName, BaseAmount, Currency,
                      IncludedMinutes, MinutesUsed, OverageMinutes, OverageRatePerMinute,
                      OverageAmount, Status, StripeInvoiceId)
                 VALUES (@OrganizationId, @PeriodStart, @PeriodEnd, @PlanName, @BaseAmount, @Currency,
                         @IncludedMinutes, @MinutesUsed, @OverageMinutes, @OverageRatePerMinute,
-                        @OverageAmount, @Status, @StripeInvoiceId);", p);
+                        @OverageAmount, @Status, @StripeInvoiceId)
+                ON CONFLICT (OrganizationId, PeriodEnd) DO NOTHING;", p);
             return inserted > 0;
         }
-        catch (Microsoft.Data.SqlClient.SqlException ex) when (ex.Number is 2601 or 2627)
+        catch (Npgsql.PostgresException ex) when (ex.SqlState == Npgsql.PostgresErrorCodes.UniqueViolation)
         {
             // Lost the race; the other caller filed this period.
             return false;
@@ -409,8 +406,8 @@ public class BillingRepository : IBillingRepository
     {
         using var conn = _db.Create();
         var rows = await conn.QueryAsync<UsagePeriod>(@"
-            SELECT TOP (@take) * FROM OrganizationUsagePeriods
-            WHERE OrganizationId = @orgId ORDER BY PeriodEnd DESC", new { orgId, take });
+            SELECT * FROM OrganizationUsagePeriods
+            WHERE OrganizationId = @orgId ORDER BY PeriodEnd DESC LIMIT @take", new { orgId, take });
         return rows.ToList();
     }
 
@@ -428,27 +425,27 @@ public class BillingRepository : IBillingRepository
     {
         using var conn = _db.Create();
 
-        // The UPDATE is its own guard: it only matches a period still Pending, so @@ROWCOUNT is 0
-        // on a repeat and the carry-over below is left alone. Without that, a redelivered webhook
-        // would subtract the same overrun again and leave the account showing a credit it has not
-        // earned.
+        // The first UPDATE is its own guard: it only matches a period still Pending, so on a repeat
+        // it returns no row and the carry-over below is left alone. Without that, a redelivered
+        // webhook would subtract the same overrun again and leave the account showing a credit it
+        // has not earned. One statement, so the two halves cannot be separated.
         await conn.ExecuteAsync($@"
-            UPDATE OrganizationUsagePeriods
-            SET Status = '{UsagePeriodStatus.Billed}', StripeInvoiceId = @stripeInvoiceId
-            WHERE Id = @usagePeriodId AND Status = '{UsagePeriodStatus.Pending}';
-
-            IF @@ROWCOUNT > 0
-            UPDATE s
+            WITH settled AS (
+                UPDATE OrganizationUsagePeriods
+                SET Status = '{UsagePeriodStatus.Billed}', StripeInvoiceId = @stripeInvoiceId
+                WHERE Id = @usagePeriodId AND Status = '{UsagePeriodStatus.Pending}'
+                RETURNING OrganizationId, OverageMinutes, OverageAmount
+            )
+            UPDATE OrganizationSubscriptions s
             SET PendingOverageMinutes =
                     CASE WHEN s.PendingOverageMinutes < p.OverageMinutes
                          THEN 0 ELSE s.PendingOverageMinutes - p.OverageMinutes END,
                 PendingOverageAmount =
                     CASE WHEN s.PendingOverageAmount < p.OverageAmount
                          THEN 0 ELSE s.PendingOverageAmount - p.OverageAmount END,
-                ModifiedAt = GETUTCDATE()
-            FROM OrganizationSubscriptions s
-            JOIN OrganizationUsagePeriods p ON p.OrganizationId = s.OrganizationId
-            WHERE p.Id = @usagePeriodId;",
+                ModifiedAt = (now() AT TIME ZONE 'utc')
+            FROM settled p
+            WHERE p.OrganizationId = s.OrganizationId;",
             new { usagePeriodId, stripeInvoiceId });
     }
 
@@ -469,25 +466,24 @@ public class BillingRepository : IBillingRepository
         conn.Open();
         using var tx = conn.BeginTransaction();
 
+        // The organization is fixed when the mirror row is first written; later deliveries only
+        // refresh what Stripe can change.
         var invoiceId = await conn.ExecuteScalarAsync<int>(@"
-            UPDATE OrganizationInvoices
-            SET Number = @Number, Status = @Status, Currency = @Currency, Subtotal = @Subtotal,
-                Total = @Total, AmountPaid = @AmountPaid, AmountDue = @AmountDue,
-                PeriodStart = @PeriodStart, PeriodEnd = @PeriodEnd,
-                HostedInvoiceUrl = @HostedInvoiceUrl, InvoicePdfUrl = @InvoicePdfUrl,
-                IssuedAt = @IssuedAt, PaidAt = @PaidAt, UpdatedAt = GETUTCDATE()
-            WHERE StripeInvoiceId = @StripeInvoiceId;
-
-            IF @@ROWCOUNT = 0
             INSERT INTO OrganizationInvoices
                 (OrganizationId, StripeInvoiceId, Number, Status, Currency, Subtotal, Total,
                  AmountPaid, AmountDue, PeriodStart, PeriodEnd, HostedInvoiceUrl, InvoicePdfUrl,
                  IssuedAt, PaidAt, UpdatedAt)
             VALUES (@OrganizationId, @StripeInvoiceId, @Number, @Status, @Currency, @Subtotal, @Total,
                     @AmountPaid, @AmountDue, @PeriodStart, @PeriodEnd, @HostedInvoiceUrl, @InvoicePdfUrl,
-                    @IssuedAt, @PaidAt, GETUTCDATE());
-
-            SELECT Id FROM OrganizationInvoices WHERE StripeInvoiceId = @StripeInvoiceId;",
+                    @IssuedAt, @PaidAt, (now() AT TIME ZONE 'utc'))
+            ON CONFLICT (StripeInvoiceId) DO UPDATE
+            SET Number = EXCLUDED.Number, Status = EXCLUDED.Status, Currency = EXCLUDED.Currency,
+                Subtotal = EXCLUDED.Subtotal, Total = EXCLUDED.Total, AmountPaid = EXCLUDED.AmountPaid,
+                AmountDue = EXCLUDED.AmountDue, PeriodStart = EXCLUDED.PeriodStart,
+                PeriodEnd = EXCLUDED.PeriodEnd, HostedInvoiceUrl = EXCLUDED.HostedInvoiceUrl,
+                InvoicePdfUrl = EXCLUDED.InvoicePdfUrl, IssuedAt = EXCLUDED.IssuedAt,
+                PaidAt = EXCLUDED.PaidAt, UpdatedAt = EXCLUDED.UpdatedAt
+            RETURNING Id;",
             inv, tx);
 
         // Stripe is the authority on what is on an invoice, so the mirrored lines are replaced
@@ -516,15 +512,16 @@ public class BillingRepository : IBillingRepository
     {
         using var conn = _db.Create();
         var invoices = (await conn.QueryAsync<OrganizationInvoice>(@"
-            SELECT TOP (@take) * FROM OrganizationInvoices
+            SELECT * FROM OrganizationInvoices
             WHERE OrganizationId = @orgId
-            ORDER BY ISNULL(IssuedAt, CreatedAt) DESC, Id DESC", new { orgId, take })).ToList();
+            ORDER BY COALESCE(IssuedAt, CreatedAt) DESC, Id DESC
+            LIMIT @take", new { orgId, take })).ToList();
 
         if (invoices.Count == 0) return invoices;
 
         var ids = invoices.Select(i => i.Id).ToArray();
         var lines = await conn.QueryAsync<OrganizationInvoiceLine>(
-            "SELECT * FROM OrganizationInvoiceLines WHERE InvoiceId IN @ids ORDER BY InvoiceId, SortOrder",
+            "SELECT * FROM OrganizationInvoiceLines WHERE InvoiceId = ANY(@ids) ORDER BY InvoiceId, SortOrder",
             new { ids });
 
         var byInvoice = lines.GroupBy(l => l.InvoiceId).ToDictionary(g => g.Key, g => g.ToList());
@@ -542,15 +539,15 @@ public class BillingRepository : IBillingRepository
         try
         {
             var inserted = await conn.ExecuteAsync(@"
-                IF NOT EXISTS (SELECT 1 FROM OrganizationPayments WHERE StripeInvoiceId = @StripeInvoiceId)
                 INSERT INTO OrganizationPayments
                     (OrganizationId, Amount, Currency, PaidAt, PeriodStart, PeriodEnd, Method,
                      Reference, Notes, RecordedByUserId, Source, StripeInvoiceId, StripePaymentIntentId)
                 VALUES (@OrganizationId, @Amount, @Currency, @PaidAt, @PeriodStart, @PeriodEnd, @Method,
-                        @Reference, @Notes, NULL, @Source, @StripeInvoiceId, @StripePaymentIntentId);", p);
+                        @Reference, @Notes, NULL, @Source, @StripeInvoiceId, @StripePaymentIntentId)
+                ON CONFLICT (StripeInvoiceId) WHERE StripeInvoiceId IS NOT NULL DO NOTHING;", p);
             return inserted > 0;
         }
-        catch (Microsoft.Data.SqlClient.SqlException ex) when (ex.Number is 2601 or 2627)
+        catch (Npgsql.PostgresException ex) when (ex.SqlState == Npgsql.PostgresErrorCodes.UniqueViolation)
         {
             return false;
         }
@@ -592,12 +589,12 @@ public class BillingRepository : IBillingRepository
     {
         using var conn = _db.Create();
         await conn.ExecuteAsync(@"
-            IF NOT EXISTS (SELECT 1 FROM OrganizationPaymentAttempts WHERE StripeSessionId = @StripeSessionId)
             INSERT INTO OrganizationPaymentAttempts
                 (OrganizationId, StripeSessionId, PlanId, PlanName, Amount, Currency, Status,
                  StartedByUserId, StartedAt)
             VALUES (@OrganizationId, @StripeSessionId, @PlanId, @PlanName, @Amount, @Currency,
-                    @Status, @StartedByUserId, GETUTCDATE());", a);
+                    @Status, @StartedByUserId, (now() AT TIME ZONE 'utc'))
+            ON CONFLICT (StripeSessionId) DO NOTHING;", a);
     }
 
     public async Task SettlePaymentAttemptAsync(string stripeSessionId, string status, string? outcome,
@@ -609,7 +606,7 @@ public class BillingRepository : IBillingRepository
             UPDATE OrganizationPaymentAttempts
             SET Status = @status,
                 Outcome = @outcome,
-                SettledAt = GETUTCDATE(),
+                SettledAt = (now() AT TIME ZONE 'utc'),
                 StripeSubscriptionId  = COALESCE(@stripeSubscriptionId, StripeSubscriptionId),
                 StripeInvoiceId       = COALESCE(@stripeInvoiceId, StripeInvoiceId),
                 StripePaymentIntentId = COALESCE(@stripePaymentIntentId, StripePaymentIntentId)
@@ -626,13 +623,14 @@ public class BillingRepository : IBillingRepository
         // about, and attaching an unrelated old row to it would be worse than attaching nothing.
         var rows = await conn.ExecuteAsync($@"
             UPDATE OrganizationPaymentAttempts
-            SET Status = @status, Outcome = @outcome, SettledAt = GETUTCDATE(),
+            SET Status = @status, Outcome = @outcome, SettledAt = (now() AT TIME ZONE 'utc'),
                 StripeInvoiceId = COALESCE(@stripeInvoiceId, StripeInvoiceId)
             WHERE Id = (
-                SELECT TOP 1 Id FROM OrganizationPaymentAttempts
+                SELECT Id FROM OrganizationPaymentAttempts
                 WHERE OrganizationId = @orgId AND Status = '{PaymentAttemptStatus.Started}'
                   AND StartedAt >= @since
-                ORDER BY StartedAt DESC);",
+                ORDER BY StartedAt DESC
+                LIMIT 1);",
             new { orgId, status, outcome, stripeInvoiceId, since = DateTime.UtcNow - within });
         return rows > 0;
     }
@@ -641,8 +639,8 @@ public class BillingRepository : IBillingRepository
     {
         using var conn = _db.Create();
         var rows = await conn.QueryAsync<PaymentAttempt>(@"
-            SELECT TOP (@take) * FROM OrganizationPaymentAttempts
-            WHERE OrganizationId = @orgId ORDER BY StartedAt DESC", new { orgId, take });
+            SELECT * FROM OrganizationPaymentAttempts
+            WHERE OrganizationId = @orgId ORDER BY StartedAt DESC LIMIT @take", new { orgId, take });
         return rows.ToList();
     }
 
@@ -653,9 +651,9 @@ public class BillingRepository : IBillingRepository
         using var conn = _db.Create();
         var rows = await conn.QueryAsync<PricingPlan>($@"
             SELECT p.*,
-                   (SELECT COUNT(*) FROM OrganizationSubscriptions s WHERE s.PlanId = p.Id) AS SubscriberCount
+                   (SELECT COUNT(*)::int FROM OrganizationSubscriptions s WHERE s.PlanId = p.Id) AS SubscriberCount
             FROM PricingPlans p
-            WHERE p.IsDeleted = 0 {(activeOnly ? "AND p.IsActive = 1" : "")}
+            WHERE p.IsDeleted = false {(activeOnly ? "AND p.IsActive = true" : "")}
             ORDER BY p.SortOrder, p.Amount, p.Name");
         return rows.ToList();
     }
@@ -664,7 +662,7 @@ public class BillingRepository : IBillingRepository
     {
         using var conn = _db.Create();
         return await conn.QuerySingleOrDefaultAsync<PricingPlan>(
-            "SELECT * FROM PricingPlans WHERE Id = @planId AND IsDeleted = 0", new { planId });
+            "SELECT * FROM PricingPlans WHERE Id = @planId AND IsDeleted = false", new { planId });
     }
 
     public async Task<PricingPlan?> FindPlanByStripePriceAsync(string stripePriceId)
@@ -673,7 +671,7 @@ public class BillingRepository : IBillingRepository
         // QueryFirst, not QuerySingle: a price id should identify one tier, but a duplicated id
         // from a botched repricing must not throw in the middle of a webhook and cost the delivery.
         return await conn.QueryFirstOrDefaultAsync<PricingPlan>(
-            "SELECT * FROM PricingPlans WHERE StripePriceId = @stripePriceId AND IsDeleted = 0",
+            "SELECT * FROM PricingPlans WHERE StripePriceId = @stripePriceId AND IsDeleted = false",
             new { stripePriceId });
     }
 
@@ -687,8 +685,8 @@ public class BillingRepository : IBillingRepository
                 SET Name = @Name, Description = @Description, Currency = @Currency, Amount = @Amount,
                     BillingCycle = @BillingCycle, IncludedMinutes = @IncludedMinutes,
                     OverageRatePerMinute = @OverageRatePerMinute, SortOrder = @SortOrder,
-                    IsActive = @IsActive, ModifiedAt = GETUTCDATE(), ModifiedByUserId = @userId
-                WHERE Id = @Id AND IsDeleted = 0",
+                    IsActive = @IsActive, ModifiedAt = (now() AT TIME ZONE 'utc'), ModifiedByUserId = @userId
+                WHERE Id = @Id AND IsDeleted = false",
                 new
                 {
                     p.Id, p.Name, p.Description, p.Currency, p.Amount, p.BillingCycle,
@@ -701,9 +699,9 @@ public class BillingRepository : IBillingRepository
             INSERT INTO PricingPlans
                 (Name, Description, Currency, Amount, BillingCycle, IncludedMinutes,
                  OverageRatePerMinute, SortOrder, IsActive, ModifiedAt, ModifiedByUserId)
-            OUTPUT INSERTED.Id
             VALUES (@Name, @Description, @Currency, @Amount, @BillingCycle, @IncludedMinutes,
-                    @OverageRatePerMinute, @SortOrder, @IsActive, GETUTCDATE(), @userId)",
+                    @OverageRatePerMinute, @SortOrder, @IsActive, (now() AT TIME ZONE 'utc'), @userId)
+            RETURNING Id",
             new
             {
                 p.Name, p.Description, p.Currency, p.Amount, p.BillingCycle,
@@ -716,7 +714,7 @@ public class BillingRepository : IBillingRepository
         using var conn = _db.Create();
         await conn.ExecuteAsync(@"
             UPDATE PricingPlans SET StripeProductId = @productId, StripePriceId = @priceId,
-                                    ModifiedAt = GETUTCDATE()
+                                    ModifiedAt = (now() AT TIME ZONE 'utc')
             WHERE Id = @planId", new { planId, productId, priceId });
     }
 
@@ -726,7 +724,7 @@ public class BillingRepository : IBillingRepository
         // Organizations already on the tier keep their copied numbers; only the catalogue entry
         // goes, so an old plan can be retired without disturbing anyone billing on it.
         await conn.ExecuteAsync(
-            "UPDATE PricingPlans SET IsDeleted = 1, IsActive = 0, ModifiedAt = GETUTCDATE() WHERE Id = @planId",
+            "UPDATE PricingPlans SET IsDeleted = true, IsActive = false, ModifiedAt = (now() AT TIME ZONE 'utc') WHERE Id = @planId",
             new { planId });
     }
 
@@ -739,34 +737,30 @@ public class BillingRepository : IBillingRepository
         var cycle = BillingCycles.Normalize(plan.BillingCycle);
 
         using var conn = _db.Create();
-        // `hadNoPlan` reads the row as it was before this statement — every SET expression in an
-        // UPDATE sees the original values — so it identifies the placeholder row that was created
-        // to hold a Stripe customer link before Checkout. That row carries no access window, and
-        // taking it over is the moment the customer's first period actually begins. Rows that were
-        // already on a plan keep the window they have: a tier change must not silently re-date
-        // what someone has paid through.
+        // In the update branch every `s.` column is the row as it was before this statement, so the
+        // CASE identifies the placeholder row that was created to hold a Stripe customer link before
+        // Checkout. That row carries no access window, and taking it over is the moment the
+        // customer's first period actually begins. Rows that were already on a plan keep the window
+        // they have: a tier change must not silently re-date what someone has paid through.
         await conn.ExecuteAsync(@"
-            DECLARE @hadNoPlan BIT = (
-                SELECT CASE WHEN PlanId IS NULL AND Amount = 0 AND IncludedMinutes = 0 THEN 1 ELSE 0 END
-                FROM OrganizationSubscriptions WHERE OrganizationId = @orgId);
-
-            UPDATE OrganizationSubscriptions
-            SET PlanId = @planId, PlanName = @planName, BillingCycle = @cycle, Amount = @amount,
-                Currency = @currency, IncludedMinutes = @includedMinutes,
-                OverageRatePerMinute = @overageRate, ModifiedAt = GETUTCDATE(),
-                StartedAt = CASE WHEN @hadNoPlan = 1 THEN GETUTCDATE() ELSE StartedAt END,
-                CurrentPeriodStart = CASE WHEN @hadNoPlan = 1 THEN GETUTCDATE() ELSE CurrentPeriodStart END,
-                CurrentPeriodEnd = CASE WHEN @hadNoPlan = 1 THEN @firstPeriodEnd ELSE CurrentPeriodEnd END,
-                -- Whatever was queued has either just been applied or been overtaken by this.
-                PendingPlanId = NULL
-            WHERE OrganizationId = @orgId;
-
-            IF @@ROWCOUNT = 0
-            INSERT INTO OrganizationSubscriptions
+            INSERT INTO OrganizationSubscriptions AS s
                 (OrganizationId, PlanId, PlanName, BillingCycle, Amount, Currency, StartedAt,
                  CurrentPeriodStart, CurrentPeriodEnd, IncludedMinutes, OverageRatePerMinute, ModifiedAt)
-            VALUES (@orgId, @planId, @planName, @cycle, @amount, @currency, GETUTCDATE(),
-                    GETUTCDATE(), @firstPeriodEnd, @includedMinutes, @overageRate, GETUTCDATE());",
+            VALUES (@orgId, @planId, @planName, @cycle, @amount, @currency, (now() AT TIME ZONE 'utc'),
+                    (now() AT TIME ZONE 'utc'), @firstPeriodEnd, @includedMinutes, @overageRate, (now() AT TIME ZONE 'utc'))
+            ON CONFLICT (OrganizationId) DO UPDATE
+            SET PlanId = EXCLUDED.PlanId, PlanName = EXCLUDED.PlanName, BillingCycle = EXCLUDED.BillingCycle,
+                Amount = EXCLUDED.Amount, Currency = EXCLUDED.Currency,
+                IncludedMinutes = EXCLUDED.IncludedMinutes,
+                OverageRatePerMinute = EXCLUDED.OverageRatePerMinute, ModifiedAt = EXCLUDED.ModifiedAt,
+                StartedAt = CASE WHEN s.PlanId IS NULL AND s.Amount = 0 AND s.IncludedMinutes = 0
+                                 THEN EXCLUDED.StartedAt ELSE s.StartedAt END,
+                CurrentPeriodStart = CASE WHEN s.PlanId IS NULL AND s.Amount = 0 AND s.IncludedMinutes = 0
+                                          THEN EXCLUDED.CurrentPeriodStart ELSE s.CurrentPeriodStart END,
+                CurrentPeriodEnd = CASE WHEN s.PlanId IS NULL AND s.Amount = 0 AND s.IncludedMinutes = 0
+                                        THEN EXCLUDED.CurrentPeriodEnd ELSE s.CurrentPeriodEnd END,
+                -- Whatever was queued has either just been applied or been overtaken by this.
+                PendingPlanId = NULL;",
             new
             {
                 orgId,
@@ -786,7 +780,7 @@ public class BillingRepository : IBillingRepository
         using var conn = _db.Create();
         await conn.ExecuteAsync(@"
             UPDATE OrganizationSubscriptions
-            SET PendingPlanId = @planId, ModifiedAt = GETUTCDATE()
+            SET PendingPlanId = @planId, ModifiedAt = (now() AT TIME ZONE 'utc')
             WHERE OrganizationId = @orgId",
             new { orgId, planId });
     }
@@ -798,8 +792,8 @@ public class BillingRepository : IBillingRepository
         using var conn = _db.Create();
         var updated = await conn.ExecuteAsync(@"
             UPDATE Organizations
-            SET IsActive = 1, SuspendedAt = NULL, SuspendedReason = NULL
-            WHERE Id = @orgId AND IsActive = 0 AND SuspendedReason = @reason",
+            SET IsActive = true, SuspendedAt = NULL, SuspendedReason = NULL
+            WHERE Id = @orgId AND IsActive = false AND SuspendedReason = @reason",
             new { orgId, reason = SuspensionReasons.Overdue });
         if (updated > 0) await _cache.RemoveAsync(CacheKeys.Org(orgId));
         return updated > 0;
@@ -811,8 +805,8 @@ public class BillingRepository : IBillingRepository
         await conn.ExecuteAsync(@"
             UPDATE Organizations
             SET AgentRestricted = @restricted,
-                AgentRestrictedAt = CASE WHEN @restricted = 1 THEN ISNULL(AgentRestrictedAt, GETUTCDATE()) ELSE NULL END,
-                AgentRestrictedReason = CASE WHEN @restricted = 1 THEN @reason ELSE NULL END
+                AgentRestrictedAt = CASE WHEN @restricted THEN COALESCE(AgentRestrictedAt, (now() AT TIME ZONE 'utc')) ELSE NULL END,
+                AgentRestrictedReason = CASE WHEN @restricted THEN @reason ELSE NULL END
             WHERE Id = @orgId", new { orgId, restricted, reason });
         // The cached organization row carries this flag, and the billing page reads it from there.
         await _cache.RemoveAsync(CacheKeys.Org(orgId));
@@ -823,8 +817,8 @@ public class BillingRepository : IBillingRepository
         using var conn = _db.Create();
         await conn.ExecuteAsync(@"
             UPDATE Organizations
-            SET TrialStartedAt = CASE WHEN TrialEndsAt > GETUTCDATE() THEN ISNULL(TrialStartedAt, GETUTCDATE())
-                                      ELSE GETUTCDATE() END,
+            SET TrialStartedAt = CASE WHEN TrialEndsAt > (now() AT TIME ZONE 'utc') THEN COALESCE(TrialStartedAt, (now() AT TIME ZONE 'utc'))
+                                      ELSE (now() AT TIME ZONE 'utc') END,
                 TrialEndsAt = @endsAtUtc
             WHERE Id = @orgId", new { orgId, endsAtUtc });
         await _cache.RemoveAsync(CacheKeys.Org(orgId));
@@ -838,45 +832,51 @@ public class BillingRepository : IBillingRepository
         using var conn = _db.Create();
         try
         {
-            // One statement, so two workers racing the same redelivery cannot both win. The UPDATE
-            // takes the row lock; the INSERT only runs when there is no row to lock, and a loser
-            // there surfaces as a duplicate-key which the catch below reads as "someone else has it".
+            // One statement, so two workers racing the same redelivery cannot both win.
+            //   claimed  — re-claims an existing event that failed, or was claimed and never
+            //              finished (the process holding it is gone). The row lock decides a race:
+            //              the loser re-checks the row after the winner commits, finds it freshly
+            //              claimed, and claims nothing. One attempt too many sets the event aside
+            //              (Abandoned) so it stops consuming deliveries; the reconciliation sweep is
+            //              what recovers the money.
+            //   inserted — first sight of the event. A concurrent first insert of the same id is
+            //              absorbed by ON CONFLICT and falls through to "someone else has it".
+            //   otherwise the event exists and is not claimable: applied already, in flight, or
+            //   abandoned. That read uses the statement's snapshot, so a row inserted by a racing
+            //   delivery is not visible and the result is AlreadyApplied (1), as it should be.
+            // Result: 0 = granted, 1 = already applied / in flight, 2 = abandoned.
             var outcome = await conn.ExecuteScalarAsync<int>(@"
-                SET NOCOUNT ON;
-                DECLARE @result INT;
-
-                UPDATE StripeWebhookEvents
-                SET Attempts = Attempts + 1, ClaimedAt = GETUTCDATE(), ProcessedAt = NULL, Error = NULL
-                WHERE Id = @eventId
-                  AND Abandoned = 0
-                  AND (
-                        -- the last attempt failed outright
-                        Error IS NOT NULL
-                        -- or it was claimed and never finished: the process holding it is gone
-                        OR (ProcessedAt IS NULL
-                            AND (ClaimedAt IS NULL OR ClaimedAt < DATEADD(minute, -@staleMinutes, GETUTCDATE())))
-                      );
-
-                IF @@ROWCOUNT > 0
-                BEGIN
-                    -- One attempt too many. Set it aside so it stops consuming deliveries, and
-                    -- leave it visible: the reconciliation sweep is what recovers the money.
-                    UPDATE StripeWebhookEvents SET Abandoned = 1, ProcessedAt = GETUTCDATE()
-                    WHERE Id = @eventId AND Attempts > @maxAttempts;
-
-                    SET @result = CASE WHEN @@ROWCOUNT > 0 THEN 2 ELSE 0 END;
-                END
-                ELSE IF EXISTS (SELECT 1 FROM StripeWebhookEvents WHERE Id = @eventId)
-                    SET @result = (SELECT CASE WHEN Abandoned = 1 THEN 2 ELSE 1 END
-                                   FROM StripeWebhookEvents WHERE Id = @eventId);
-                ELSE
-                BEGIN
+                WITH claimed AS (
+                    UPDATE StripeWebhookEvents
+                    SET Attempts = Attempts + 1,
+                        ClaimedAt = (now() AT TIME ZONE 'utc'),
+                        Error = NULL,
+                        Abandoned = Attempts + 1 > @maxAttempts,
+                        ProcessedAt = CASE WHEN Attempts + 1 > @maxAttempts THEN (now() AT TIME ZONE 'utc') END
+                    WHERE Id = @eventId
+                      AND NOT Abandoned
+                      AND (
+                            -- the last attempt failed outright
+                            Error IS NOT NULL
+                            -- or it was claimed and never finished
+                            OR (ProcessedAt IS NULL
+                                AND (ClaimedAt IS NULL
+                                     OR ClaimedAt < (now() AT TIME ZONE 'utc') - make_interval(mins => @staleMinutes)))
+                          )
+                    RETURNING Abandoned
+                ),
+                inserted AS (
                     INSERT INTO StripeWebhookEvents (Id, Type, Attempts, ClaimedAt)
-                    VALUES (@eventId, @type, 1, GETUTCDATE());
-                    SET @result = 0;
-                END
-
-                SELECT @result;",
+                    SELECT @eventId, @type, 1, (now() AT TIME ZONE 'utc')
+                    WHERE NOT EXISTS (SELECT 1 FROM StripeWebhookEvents WHERE Id = @eventId)
+                    ON CONFLICT (Id) DO NOTHING
+                    RETURNING 0 AS Result
+                )
+                SELECT COALESCE(
+                    (SELECT CASE WHEN Abandoned THEN 2 ELSE 0 END FROM claimed),
+                    (SELECT Result FROM inserted),
+                    (SELECT CASE WHEN Abandoned THEN 2 ELSE 1 END FROM StripeWebhookEvents WHERE Id = @eventId),
+                    1);",
                 new { eventId, type, maxAttempts, staleMinutes });
 
             return outcome switch
@@ -886,7 +886,7 @@ public class BillingRepository : IBillingRepository
                 _ => WebhookClaim.AlreadyApplied,
             };
         }
-        catch (Microsoft.Data.SqlClient.SqlException ex) when (ex.Number is 2601 or 2627)
+        catch (Npgsql.PostgresException ex) when (ex.SqlState == Npgsql.PostgresErrorCodes.UniqueViolation)
         {
             // Another delivery of the same event inserted first. Theirs is in flight, so this one
             // steps aside rather than running the handler alongside it.
@@ -898,7 +898,7 @@ public class BillingRepository : IBillingRepository
     {
         using var conn = _db.Create();
         await conn.ExecuteAsync(
-            "UPDATE StripeWebhookEvents SET ProcessedAt = GETUTCDATE(), Error = @error WHERE Id = @eventId",
+            "UPDATE StripeWebhookEvents SET ProcessedAt = (now() AT TIME ZONE 'utc'), Error = @error WHERE Id = @eventId",
             new { eventId, error = error?.Length > 1000 ? error[..1000] : error });
     }
 
@@ -906,10 +906,11 @@ public class BillingRepository : IBillingRepository
     {
         using var conn = _db.Create();
         var rows = await conn.QueryAsync<StuckWebhookEvent>(@"
-            SELECT TOP (@take) Id, Type, ReceivedAt, ClaimedAt, Attempts, Abandoned, Error
+            SELECT Id, Type, ReceivedAt, ClaimedAt, Attempts, Abandoned, Error
             FROM StripeWebhookEvents
-            WHERE Abandoned = 1 OR Error IS NOT NULL OR ProcessedAt IS NULL
-            ORDER BY ReceivedAt DESC", new { take });
+            WHERE Abandoned = true OR Error IS NOT NULL OR ProcessedAt IS NULL
+            ORDER BY ReceivedAt DESC
+            LIMIT @take", new { take });
         return rows.ToList();
     }
 }

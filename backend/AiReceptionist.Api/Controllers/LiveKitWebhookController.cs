@@ -64,7 +64,7 @@ public class LiveKitWebhookController : ControllerBase
             return Ok();
 
         // Only a phone caller carries the number it dialled, which is what says whose call this is.
-        var dialed = PhoneUtil.ToE164(GetString(attributes, "sip.trunkPhoneNumber"));
+        var dialed = PhoneUtil.FromNetwork(GetString(attributes, "sip.trunkPhoneNumber"));
         var room = root.TryGetProperty("room", out var r) ? GetString(r, "name") : null;
         if (dialed is null || room is null) return Ok();
 

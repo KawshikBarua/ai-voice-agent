@@ -38,6 +38,8 @@ public class PayloadKeyRing : IPayloadKeyRing, IDisposable
     private readonly ConcurrentDictionary<string, Entry> _sessions = new();
     private readonly TimeSpan _lifetime;
     private readonly ILogger<PayloadKeyRing> _logger;
+    private readonly int _maxSessions;
+    private readonly object _capacityGate = new();
     private DateTime _lastPruneUtc = DateTime.UtcNow;
 
     private sealed class Entry
@@ -51,6 +53,7 @@ public class PayloadKeyRing : IPayloadKeyRing, IDisposable
         _logger = logger;
         var minutes = configuration.GetValue("Encryption:SessionMinutes", 120);
         _lifetime = TimeSpan.FromMinutes(Math.Clamp(minutes, 5, 24 * 60));
+        _maxSessions = Math.Max(10, configuration.GetValue("Encryption:MaxSessions", 10_000));
 
         PublicKeySpki = Convert.ToBase64String(_rsa.ExportSubjectPublicKeyInfo());
         // A hash of the public key, not a random id: two processes with the same key would
@@ -80,6 +83,7 @@ public class PayloadKeyRing : IPayloadKeyRing, IDisposable
         }
 
         Prune();
+        MakeRoom();
         var sessionId = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
         var expires = DateTime.UtcNow.Add(_lifetime);
         _sessions[sessionId] = new Entry { Key = key, ExpiresUtc = expires };
@@ -99,6 +103,26 @@ public class PayloadKeyRing : IPayloadKeyRing, IDisposable
 
         entry.ExpiresUtc = DateTime.UtcNow.Add(_lifetime);
         return entry.Key;
+    }
+
+    public int SessionCount => _sessions.Count;
+
+    /// <summary>Anyone can open a session, so their number is capped. At the cap the ones idle
+    /// longest go (a tenth at a time); a browser that loses its session simply handshakes again.</summary>
+    private void MakeRoom()
+    {
+        if (_sessions.Count < _maxSessions) return;
+
+        lock (_capacityGate)
+        {
+            if (_sessions.Count < _maxSessions) return;
+
+            var drop = _sessions.Count - _maxSessions + Math.Max(1, _maxSessions / 10);
+            foreach (var (id, _) in _sessions.ToArray().OrderBy(s => s.Value.ExpiresUtc).Take(drop))
+                _sessions.TryRemove(id, out _);
+            _logger.LogWarning("Payload session cap of {Max} reached; dropped {Count} idle sessions.",
+                _maxSessions, drop);
+        }
     }
 
     /// <summary>Swept on session creation rather than on a timer: the dictionary only grows when

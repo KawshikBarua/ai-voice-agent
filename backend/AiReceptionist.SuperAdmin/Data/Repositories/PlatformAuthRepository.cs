@@ -21,6 +21,6 @@ public class PlatformAuthRepository : IPlatformAuthRepository
         return await conn.QuerySingleOrDefaultAsync<PlatformUser>(@"
             SELECT Id, OrganizationId, FullName, Email, PasswordHash, Role
             FROM Users
-            WHERE Email = @email AND Role = 'SuperAdmin' AND IsDeleted = 0", new { email });
+            WHERE lower(Email) = lower(@email) AND Role = 'SuperAdmin' AND IsDeleted = false", new { email });
     }
 }

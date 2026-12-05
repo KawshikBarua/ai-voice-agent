@@ -1,4 +1,21 @@
+import { useEffect, useState } from 'react'
 import { motion } from 'framer-motion'
+import { Link } from 'react-router-dom'
+
+/**
+ * The mark with the name set in type beside it. The combined logo.png carries its wordmark at
+ * about a third of the mark's height, which at sidebar size is under 9px and unreadable; live
+ * text holds its size and follows the theme.
+ */
+export function Brand({ className = '', size = 'md' }) {
+  const s = size === 'lg' ? ['h-10 w-10', 'text-2xl'] : ['h-8 w-8', 'text-lg']
+  return (
+    <span className={`flex shrink-0 items-center gap-2 ${className}`}>
+      <img src="/logo-mark.png" alt="" className={`${s[0]} object-contain`} />
+      <span className={`font-display ${s[1]} font-semibold tracking-[-0.02em] text-ink`}>Frontly</span>
+    </span>
+  )
+}
 
 export function Card({ children, className = '', ...rest }) {
   return (
@@ -64,10 +81,43 @@ export function PillButton({ children, variant = 'dark', className = '', ...rest
   }
   return (
     <button
-      className={`inline-flex items-center justify-center gap-2 rounded-pill px-4 py-2 text-sm font-semibold transition ${styles[variant]} ${className}`}
+      className={`inline-flex items-center justify-center gap-2 rounded-pill px-4 py-2 text-sm font-semibold transition active:scale-[0.97] ${styles[variant]} ${className}`}
       {...rest}
     >
       {children}
+    </button>
+  )
+}
+
+/**
+ * A destructive action that takes two taps.
+ *
+ * Remove and Delete used to act on the first touch, with nothing to undo them — and on a phone
+ * they sit a thumb's width from Edit. The first tap arms the button and changes its words; the
+ * second, within four seconds, does it. Looking away or tapping elsewhere disarms it. It stays
+ * in the row rather than opening a dialog, so a list can be pruned quickly on purpose but not
+ * by accident.
+ */
+export function DangerButton({ onConfirm, children = 'Remove', confirmLabel = 'Tap again to confirm', disabled, className = '' }) {
+  const [armed, setArmed] = useState(false)
+
+  useEffect(() => {
+    if (!armed) return undefined
+    const timer = setTimeout(() => setArmed(false), 4000)
+    return () => clearTimeout(timer)
+  }, [armed])
+
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      onBlur={() => setArmed(false)}
+      onClick={() => { if (armed) { setArmed(false); onConfirm() } else setArmed(true) }}
+      className={`shrink-0 rounded-pill px-3 py-1 text-xs font-semibold transition active:scale-[0.97] disabled:opacity-50 ${
+        armed ? 'bg-danger text-card' : 'text-danger hover:bg-danger-soft'
+      } ${className}`}
+    >
+      <span aria-live="polite">{armed ? confirmLabel : children}</span>
     </button>
   )
 }
@@ -127,7 +177,7 @@ export function Segmented({ value, onChange, options, size = 'md' }) {
           role="tab"
           aria-selected={value === o.value}
           onClick={() => onChange(o.value)}
-          className={`rounded-pill font-semibold transition ${pad} ${
+          className={`rounded-pill font-semibold transition active:scale-[0.97] ${pad} ${
             value === o.value ? 'bg-card text-ink shadow-sm' : 'text-muted hover:text-ink-soft'
           }`}
         >
@@ -159,6 +209,58 @@ export function Delta({ value, since, goodWhenUp = true }) {
       {since && <span className="font-medium text-muted">{since}</span>}
     </span>
   )
+}
+
+/** Small inline icons, drawn in the same stroke as the sidebar set. They replace emoji, which
+ *  render as a different picture on every operating system and ignore the theme's colours. */
+const GLYPHS = {
+  pin: ['M12 21s-7-5.6-7-11a7 7 0 0 1 14 0c0 5.4-7 11-7 11z', 'M12 12.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z'],
+  warning: ['M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z', 'M12 9v4', 'M12 17h.01'],
+  phone: ['M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3 19.5 19.5 0 0 1-6-6 19.8 19.8 0 0 1-3-8.7A2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.13.96.36 1.9.7 2.8a2 2 0 0 1-.45 2.1L8.1 9.9a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.45c.9.34 1.84.57 2.8.7A2 2 0 0 1 22 16.9z'],
+  book: ['M4 19.5A2.5 2.5 0 0 1 6.5 17H20', 'M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z'],
+  repeat: ['M17 2l4 4-4 4', 'M3 11V9a4 4 0 0 1 4-4h14', 'M7 22l-4-4 4-4', 'M21 13v2a4 4 0 0 1-4 4H3'],
+}
+
+export function Glyph({ name, className = 'h-3.5 w-3.5' }) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"
+      strokeLinejoin="round" aria-hidden="true" className={`inline-block shrink-0 ${className}`}>
+      {GLYPHS[name].map((d) => <path key={d} d={d} />)}
+    </svg>
+  )
+}
+
+/**
+ * A headline figure: label, number, unit, and a line of context under it. `featured` is the dark
+ * tile a row leads with; `to` makes the whole tile a link. Shared by the Dashboard, Appointments
+ * and Catalogue, so a number reads the same wherever it appears.
+ */
+export function StatTile({ label, value, unit, footnote, delta, featured, to, children }) {
+  const body = (
+    <div className={`flex h-full min-w-0 flex-col rounded-card p-3.5 shadow-sm transition sm:p-5 ${
+      featured ? 'bg-ink text-on-ink' : 'bg-card hover:shadow-md'
+    }`}>
+      <div className="flex items-start justify-between gap-2">
+        <p className={`text-xs font-medium ${featured ? 'opacity-70' : 'text-muted'}`}>{label}</p>
+        {to && (
+          <span aria-hidden="true" className={`grid h-6 w-6 shrink-0 place-items-center rounded-full text-xs ${
+            featured ? 'bg-on-ink/15' : 'bg-panel text-ink-soft'
+          }`}>↗</span>
+        )}
+      </div>
+      <p className="mt-2 flex flex-wrap items-baseline gap-x-1.5">
+        <span className="text-2xl font-bold leading-none sm:text-3xl">{value}</span>
+        {unit && <span className={`text-sm font-medium ${featured ? 'opacity-70' : 'text-muted'}`}>{unit}</span>}
+      </p>
+      <div className="mt-3 flex-1">{children}</div>
+      <div className="mt-3 min-h-[18px]">
+        {delta !== undefined ? delta : (
+          <p className={`text-xs ${featured ? 'opacity-70' : 'text-muted'}`}>{footnote}</p>
+        )}
+      </div>
+    </div>
+  )
+  return to ? <Link to={to} className="block h-full">{body}</Link> : body
 }
 
 export function EmptyState({ message }) {

@@ -24,6 +24,11 @@ public class ExceptionMiddleware
         {
             await WriteAsync(context, StatusCodes.Status401Unauthorized, ex.Message);
         }
+        catch (BadHttpRequestException ex)
+        {
+            // Chiefly a body over the size limit (413).
+            await WriteAsync(context, ex.StatusCode, "The request was not accepted.");
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Unhandled exception for {Path} (trace {TraceId})",

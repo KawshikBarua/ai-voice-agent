@@ -14,6 +14,9 @@ export const resolveTheme = (mode) =>
 /** The single place the class is written — index.html's pre-paint script mirrors this. */
 export const applyTheme = (resolved) => {
   document.documentElement.classList.toggle('dark', resolved === 'dark')
+  // The browser bar / installed status bar follows the app shell (the --color-panel values).
+  document.querySelector('meta[name="theme-color"]')
+    ?.setAttribute('content', resolved === 'dark' ? '#101b1f' : '#f3f8f9')
 }
 
 export const useThemeStore = create(

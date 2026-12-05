@@ -48,23 +48,22 @@ public class BillingRepository : IBillingRepository
     public async Task UpsertSubscriptionAsync(Subscription s, int? userId)
     {
         using var conn = _db.Create();
+        // StartedAt is set when the row is first created and never moved by an edit.
         await conn.ExecuteAsync(@"
-            UPDATE OrganizationSubscriptions
-            SET PlanName = @PlanName, BillingCycle = @BillingCycle, Amount = @Amount, Currency = @Currency,
-                CurrentPeriodStart = @CurrentPeriodStart, CurrentPeriodEnd = @CurrentPeriodEnd,
-                GraceDays = @GraceDays, AutoSuspend = @AutoSuspend, IncludedMinutes = @IncludedMinutes,
-                OverageRatePerMinute = @OverageRatePerMinute,
-                Notes = @Notes, ModifiedAt = GETUTCDATE(), ModifiedByUserId = @userId
-            WHERE OrganizationId = @OrganizationId;
-
-            IF @@ROWCOUNT = 0
             INSERT INTO OrganizationSubscriptions
                 (OrganizationId, PlanName, BillingCycle, Amount, Currency, StartedAt,
                  CurrentPeriodStart, CurrentPeriodEnd, GraceDays, AutoSuspend, IncludedMinutes,
                  OverageRatePerMinute, Notes, ModifiedAt, ModifiedByUserId)
-            VALUES (@OrganizationId, @PlanName, @BillingCycle, @Amount, @Currency, GETUTCDATE(),
+            VALUES (@OrganizationId, @PlanName, @BillingCycle, @Amount, @Currency, (now() AT TIME ZONE 'utc'),
                     @CurrentPeriodStart, @CurrentPeriodEnd, @GraceDays, @AutoSuspend, @IncludedMinutes,
-                    @OverageRatePerMinute, @Notes, GETUTCDATE(), @userId);",
+                    @OverageRatePerMinute, @Notes, (now() AT TIME ZONE 'utc'), @userId)
+            ON CONFLICT (OrganizationId) DO UPDATE
+            SET PlanName = EXCLUDED.PlanName, BillingCycle = EXCLUDED.BillingCycle, Amount = EXCLUDED.Amount,
+                Currency = EXCLUDED.Currency, CurrentPeriodStart = EXCLUDED.CurrentPeriodStart,
+                CurrentPeriodEnd = EXCLUDED.CurrentPeriodEnd, GraceDays = EXCLUDED.GraceDays,
+                AutoSuspend = EXCLUDED.AutoSuspend, IncludedMinutes = EXCLUDED.IncludedMinutes,
+                OverageRatePerMinute = EXCLUDED.OverageRatePerMinute, Notes = EXCLUDED.Notes,
+                ModifiedAt = EXCLUDED.ModifiedAt, ModifiedByUserId = EXCLUDED.ModifiedByUserId;",
             new
             {
                 s.OrganizationId, s.PlanName, s.BillingCycle, s.Amount, s.Currency,
@@ -77,11 +76,12 @@ public class BillingRepository : IBillingRepository
     {
         using var conn = _db.Create();
         var rows = await conn.QueryAsync<Payment>(@"
-            SELECT TOP (@take) p.*, u.FullName AS RecordedByName
+            SELECT p.*, u.FullName AS RecordedByName
             FROM OrganizationPayments p
             LEFT JOIN Users u ON u.Id = p.RecordedByUserId
             WHERE p.OrganizationId = @orgId
-            ORDER BY p.PaidAt DESC, p.Id DESC", new { orgId, take });
+            ORDER BY p.PaidAt DESC, p.Id DESC
+            LIMIT @take", new { orgId, take });
         return rows.ToList();
     }
 
@@ -101,7 +101,7 @@ public class BillingRepository : IBillingRepository
         await conn.ExecuteAsync(@"
             UPDATE OrganizationSubscriptions
             SET CurrentPeriodStart = @newPeriodStart, CurrentPeriodEnd = @newPeriodEnd,
-                ModifiedAt = GETUTCDATE(), ModifiedByUserId = @userId
+                ModifiedAt = (now() AT TIME ZONE 'utc'), ModifiedByUserId = @userId
             WHERE OrganizationId = @orgId", new { orgId, newPeriodStart, newPeriodEnd, userId });
     }
 
@@ -109,7 +109,7 @@ public class BillingRepository : IBillingRepository
     {
         using var conn = _db.Create();
         return await conn.ExecuteScalarAsync<decimal>(
-            "SELECT ISNULL(SUM(Amount),0) FROM OrganizationPayments WHERE PaidAt >= @since", new { since });
+            "SELECT COALESCE(SUM(Amount),0) FROM OrganizationPayments WHERE PaidAt >= @since", new { since });
     }
 
     public async Task<IReadOnlyList<PricingPlan>> ListPlansAsync(bool activeOnly = false)
@@ -117,9 +117,9 @@ public class BillingRepository : IBillingRepository
         using var conn = _db.Create();
         var rows = await conn.QueryAsync<PricingPlan>($@"
             SELECT p.*,
-                   (SELECT COUNT(*) FROM OrganizationSubscriptions s WHERE s.PlanId = p.Id) AS SubscriberCount
+                   (SELECT COUNT(*)::int FROM OrganizationSubscriptions s WHERE s.PlanId = p.Id) AS SubscriberCount
             FROM PricingPlans p
-            WHERE p.IsDeleted = 0 {(activeOnly ? "AND p.IsActive = 1" : "")}
+            WHERE p.IsDeleted = false {(activeOnly ? "AND p.IsActive = true" : "")}
             ORDER BY p.SortOrder, p.Amount, p.Name");
         return rows.ToList();
     }
@@ -128,8 +128,9 @@ public class BillingRepository : IBillingRepository
     {
         using var conn = _db.Create();
         var rows = await conn.QueryAsync<UsagePeriod>(@"
-            SELECT TOP (@take) * FROM OrganizationUsagePeriods
-            WHERE OrganizationId = @orgId ORDER BY PeriodEnd DESC", new { orgId, take });
+            SELECT * FROM OrganizationUsagePeriods
+            WHERE OrganizationId = @orgId ORDER BY PeriodEnd DESC
+            LIMIT @take", new { orgId, take });
         return rows.ToList();
     }
 
@@ -137,15 +138,16 @@ public class BillingRepository : IBillingRepository
     {
         using var conn = _db.Create();
         var invoices = (await conn.QueryAsync<OrganizationInvoice>(@"
-            SELECT TOP (@take) * FROM OrganizationInvoices
+            SELECT * FROM OrganizationInvoices
             WHERE OrganizationId = @orgId
-            ORDER BY ISNULL(IssuedAt, CreatedAt) DESC, Id DESC", new { orgId, take })).ToList();
+            ORDER BY COALESCE(IssuedAt, CreatedAt) DESC, Id DESC
+            LIMIT @take", new { orgId, take })).ToList();
 
         if (invoices.Count == 0) return invoices;
 
         var ids = invoices.Select(i => i.Id).ToArray();
         var lines = await conn.QueryAsync<OrganizationInvoiceLine>(
-            "SELECT * FROM OrganizationInvoiceLines WHERE InvoiceId IN @ids ORDER BY InvoiceId, SortOrder",
+            "SELECT * FROM OrganizationInvoiceLines WHERE InvoiceId = ANY(@ids) ORDER BY InvoiceId, SortOrder",
             new { ids });
 
         var byInvoice = lines.GroupBy(l => l.InvoiceId).ToDictionary(g => g.Key, g => g.ToList());

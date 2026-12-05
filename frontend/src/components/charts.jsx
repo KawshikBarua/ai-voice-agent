@@ -312,7 +312,10 @@ export function AreaTrend({
           <>
             <line x1={padLeft} x2={width - padRight} y1={y(mean)} y2={y(mean)}
               stroke="var(--color-axis)" strokeWidth="1" />
-            <text x={width - padRight} y={y(mean) - 6} textAnchor="end"
+            {/* At the left, with a card-coloured halo. The series ends at the right edge, usually
+                close to its own average, so a label anchored there was drawn through the line. */}
+            <text x={padLeft + 6} y={y(mean) - 6} textAnchor="start"
+              stroke="var(--color-card)" strokeWidth="4" strokeLinejoin="round" style={{ paintOrder: 'stroke' }}
               className="fill-muted text-2xs">avg {formatTick(Math.round(mean))}</text>
           </>
         )}

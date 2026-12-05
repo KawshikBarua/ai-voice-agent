@@ -1,242 +1,118 @@
-import { useState } from 'react'
-import { useNavigate } from 'react-router-dom'
-import { motion } from 'framer-motion'
+import { forwardRef, useEffect, useId, useRef, useState } from 'react'
+import { Navigate, useNavigate } from 'react-router-dom'
+import { AnimatePresence, motion } from 'framer-motion'
 import { api } from '../api/client'
 import { setRemember, useAuthStore } from '../store/auth'
+import { Brand } from '../components/ui'
 
-/* Thin geometric line work behind the hero — kept very low opacity so it reads as texture. */
-function HeroPattern() {
+const MIN_PASSWORD = 8
+/** How long "Send another" waits, so an impatient second click doesn't spend the hourly allowance. */
+const RESEND_SECONDS = 30
+
+const Field = forwardRef(function Field({ id, label, trailing, ...rest }, ref) {
   return (
-    <svg className="absolute inset-0 h-full w-full" aria-hidden="true">
-      <defs>
-        <pattern id="hero-grid" width="56" height="56" patternUnits="userSpaceOnUse">
-          <path d="M56 0H0V56" fill="none" stroke="#ffffff" strokeWidth="0.6" />
-        </pattern>
-        <pattern id="hero-diag" width="120" height="120" patternUnits="userSpaceOnUse">
-          <path d="M0 120L120 0M-30 30L30 -30M90 150L150 90" fill="none" stroke="#ffffff" strokeWidth="0.6" />
-        </pattern>
-      </defs>
-      <rect width="100%" height="100%" fill="url(#hero-grid)" opacity="0.05" />
-      <rect width="100%" height="100%" fill="url(#hero-diag)" opacity="0.04" />
-      <g fill="none" stroke="#ffffff" opacity="0.06">
-        <circle cx="50%" cy="52%" r="200" />
-        <circle cx="50%" cy="52%" r="290" />
-        <circle cx="50%" cy="52%" r="380" />
-      </g>
-    </svg>
-  )
-}
-
-/* Stylised 3D-ish character: young professional, gray side part, white tee, blue jeans,
-   silver laptop — plus the headset, because this product is a voice agent. */
-function HeroCharacter() {
-  return (
-    <svg viewBox="0 0 400 440" className="relative h-full w-full" aria-hidden="true">
-      <defs>
-        <linearGradient id="skin" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor="#f9d3b4" />
-          <stop offset="100%" stopColor="#e0a77f" />
-        </linearGradient>
-        <linearGradient id="hair" x1="0.2" y1="0" x2="0.9" y2="1">
-          <stop offset="0%" stopColor="#c9ccd4" />
-          <stop offset="100%" stopColor="#7f838e" />
-        </linearGradient>
-        <linearGradient id="tee" x1="0.1" y1="0" x2="0.9" y2="1">
-          <stop offset="0%" stopColor="#ffffff" />
-          <stop offset="100%" stopColor="#d3d9e4" />
-        </linearGradient>
-        <linearGradient id="jeans" x1="0.1" y1="0" x2="0.9" y2="1">
-          <stop offset="0%" stopColor="#5b83d4" />
-          <stop offset="100%" stopColor="#2b4685" />
-        </linearGradient>
-        <linearGradient id="silver" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stopColor="#f2f4f8" />
-          <stop offset="55%" stopColor="#ccd2dd" />
-          <stop offset="100%" stopColor="#a7aeba" />
-        </linearGradient>
-        <linearGradient id="screen" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stopColor="#2a3350" />
-          <stop offset="100%" stopColor="#141826" />
-        </linearGradient>
-        <radialGradient id="floorGlow" cx="0.5" cy="0.5" r="0.5">
-          <stop offset="0%" stopColor="#7c8cff" stopOpacity="0.45" />
-          <stop offset="100%" stopColor="#7c8cff" stopOpacity="0" />
-        </radialGradient>
-      </defs>
-
-      {/* soft light pooled under the figure */}
-      <ellipse cx="200" cy="404" rx="150" ry="34" fill="url(#floorGlow)" />
-      <ellipse cx="200" cy="406" rx="86" ry="15" fill="#000000" opacity="0.35" />
-
-      {/* legs */}
-      <path d="M176 268h20l-4 122c0 6-4 9-10 9s-10-3-10-9z" fill="url(#jeans)" />
-      <path d="M204 268h20l4 122c0 6-4 9-10 9s-10-3-10-9z" fill="url(#jeans)" />
-      <path d="M176 268h48l-2 22h-44z" fill="#000000" opacity="0.14" />
-      {/* sneakers */}
-      <path d="M170 386h22v10c0 5-5 8-14 8h-14c-4 0-6-2-6-5 0-4 3-6 7-8z" fill="#f4f6fa" />
-      <path d="M208 386h22l5 5c4 2 7 4 7 8 0 3-2 5-6 5h-14c-9 0-14-3-14-8z" fill="#f4f6fa" />
-
-      {/* arms — bare forearms below short sleeves */}
-      <path d="M168 192L145 236L160 274" fill="none" stroke="url(#skin)" strokeWidth="16" strokeLinecap="round" strokeLinejoin="round" />
-      <path d="M232 192L255 236L240 274" fill="none" stroke="url(#skin)" strokeWidth="16" strokeLinecap="round" strokeLinejoin="round" />
-
-      {/* torso / tee */}
-      <path
-        d="M200 166c18 0 32 9 35 22l8 68c1 7-4 12-12 12h-62c-8 0-13-5-12-12l8-68c3-13 17-22 35-22z"
-        fill="url(#tee)"
-      />
-      <path d="M200 166c-8 0-13 7-13 15h26c0-8-5-15-13-15z" fill="#000000" opacity="0.08" />
-      {/* short sleeves */}
-      <path d="M170 184L160 212" fill="none" stroke="url(#tee)" strokeWidth="26" strokeLinecap="round" />
-      <path d="M230 184L240 212" fill="none" stroke="url(#tee)" strokeWidth="26" strokeLinecap="round" />
-      <path d="M172 212L149 219M228 212L251 219" fill="none" stroke="#000000" strokeWidth="2" opacity="0.07" strokeLinecap="round" />
-
-      {/* laptop */}
-      <g>
-        <rect x="150" y="214" width="100" height="60" rx="6" fill="url(#silver)" />
-        <rect x="156" y="220" width="88" height="48" rx="3" fill="url(#screen)" />
-        <path d="M161 256h22v7h-22zM161 242h50v6h-50zM161 229h34v6h-34z" fill="#8fa6ff" opacity="0.75" />
-        <path d="M142 274h116l13 13c3 3 1 6-3 6H132c-4 0-6-3-3-6z" fill="url(#silver)" />
-        <path d="M142 274h116l4 4H138z" fill="#000000" opacity="0.14" />
-      </g>
-
-      {/* hands gripping the laptop */}
-      <circle cx="163" cy="277" r="11" fill="url(#skin)" />
-      <circle cx="237" cy="277" r="11" fill="url(#skin)" />
-
-      {/* neck + head */}
-      <path d="M188 140h24v26h-24z" fill="url(#skin)" />
-      <path d="M188 148c7 6 17 6 24 0v-8h-24z" fill="#000000" opacity="0.12" />
-      <ellipse cx="200" cy="106" rx="42" ry="45" fill="url(#skin)" />
-      {/* ears */}
-      <ellipse cx="159" cy="110" rx="7" ry="10" fill="url(#skin)" />
-      <ellipse cx="241" cy="110" rx="7" ry="10" fill="url(#skin)" />
-      {/* gray side-part hair */}
-      <path
-        d="M200 60c26 0 43 17 43 39 0 5-1 10-2 14-2-14-8-22-18-26-14 12-38 15-56 9 3 12 0 20-6 25-2-6-3-14-3-22 0-23 16-39 42-39z"
-        fill="url(#hair)"
-      />
-      {/* face */}
-      <ellipse cx="185" cy="108" rx="4" ry="5.5" fill="#20242e" />
-      <ellipse cx="215" cy="108" rx="4" ry="5.5" fill="#20242e" />
-      <path d="M176 96c5-4 11-4 15-1M209 95c4-3 10-3 15 1" fill="none" stroke="#6d7280" strokeWidth="3" strokeLinecap="round" />
-      <path d="M191 126c5 5 13 5 18 0" fill="none" stroke="#b4744f" strokeWidth="3.4" strokeLinecap="round" />
-      <ellipse cx="171" cy="122" rx="8" ry="5" fill="#f08f7c" opacity="0.35" />
-      <ellipse cx="229" cy="122" rx="8" ry="5" fill="#f08f7c" opacity="0.35" />
-
-      {/* headset */}
-      <path d="M158 108a42 46 0 0 1 84 0" fill="none" stroke="#2f3543" strokeWidth="8" strokeLinecap="round" />
-      <rect x="148" y="98" width="16" height="26" rx="7" fill="#2f3543" />
-      <rect x="236" y="98" width="16" height="26" rx="7" fill="#2f3543" />
-      <path d="M156 124c0 14 8 22 20 24" fill="none" stroke="#2f3543" strokeWidth="4.5" strokeLinecap="round" />
-      <circle cx="177" cy="149" r="5" fill="#7c8cff" />
-    </svg>
-  )
-}
-
-/* Abstract 3D props that orbit the character. */
-function FloatingProps() {
-  const float = (dy, duration, delay = 0) => ({
-    animate: { y: [0, dy, 0] },
-    transition: { duration, delay, repeat: Infinity, ease: 'easeInOut' },
-  })
-
-  return (
-    <>
-      {/* hexagon frame around the character */}
-      <svg
-        className="pointer-events-none absolute left-1/2 top-[42%] h-[64%] max-h-[470px] w-auto -translate-x-1/2 -translate-y-1/2"
-        viewBox="0 0 200 220"
-        fill="none"
-        aria-hidden="true"
-      >
-        <path
-          d="M100 4l83 48v116l-83 48-83-48V52z"
-          stroke="url(#hexStroke)"
-          strokeWidth="1.2"
-          strokeLinejoin="round"
-        />
-        <defs>
-          <linearGradient id="hexStroke" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0%" stopColor="#8f7cff" stopOpacity="0.75" />
-            <stop offset="50%" stopColor="#ffffff" stopOpacity="0.18" />
-            <stop offset="100%" stopColor="#3ddc97" stopOpacity="0.7" />
-          </linearGradient>
-        </defs>
-      </svg>
-
-      {/* purple crystal cube */}
-      <motion.svg
-        {...float(-16, 6)}
-        className="absolute left-[10%] top-[16%] w-16 drop-shadow-[0_16px_30px_rgba(124,92,255,0.5)]"
-        viewBox="0 0 100 110"
-        aria-hidden="true"
-      >
-        <path d="M50 2l46 26-46 26L4 28z" fill="#b39bff" />
-        <path d="M4 28l46 26v52L4 80z" fill="#7a54e8" />
-        <path d="M96 28L50 54v52l46-26z" fill="#5b34c9" />
-      </motion.svg>
-
-      {/* green glowing sphere */}
-      <motion.div
-        {...float(18, 7, 0.6)}
-        className="absolute right-[12%] top-[22%] h-14 w-14 rounded-full"
-        style={{
-          background: 'radial-gradient(circle at 32% 28%, #b9ffdf 0%, #3ddc97 45%, #12a06a 100%)',
-          boxShadow: '0 0 44px 8px rgba(61,220,151,0.45)',
-        }}
-      />
-
-      {/* small neon square */}
-      <motion.div
-        {...float(-12, 5.5, 0.3)}
-        className="absolute right-[18%] bottom-[20%] h-10 w-10 rotate-12 rounded-[8px] border border-[#8f7cff]/80"
-        style={{ boxShadow: '0 0 22px rgba(143,124,255,0.45) inset, 0 0 22px rgba(143,124,255,0.35)' }}
-      />
-
-      {/* neon outlined triangles */}
-      <motion.svg {...float(14, 6.5, 0.9)} className="absolute left-[16%] bottom-[24%] w-12" viewBox="0 0 60 54" aria-hidden="true">
-        <path d="M30 4l26 46H4z" fill="none" stroke="#3ddc97" strokeWidth="2" strokeLinejoin="round" opacity="0.85" />
-      </motion.svg>
-      <motion.svg {...float(-10, 5, 1.2)} className="absolute right-[26%] top-[9%] w-8" viewBox="0 0 60 54" aria-hidden="true">
-        <path d="M30 4l26 46H4z" fill="none" stroke="#8f7cff" strokeWidth="2.6" strokeLinejoin="round" opacity="0.8" />
-      </motion.svg>
-      <motion.svg {...float(12, 7.5, 0.4)} className="absolute left-[26%] top-[62%] w-7 rotate-180" viewBox="0 0 60 54" aria-hidden="true">
-        <path d="M30 4l26 46H4z" fill="none" stroke="#ffffff" strokeWidth="2.6" strokeLinejoin="round" opacity="0.35" />
-      </motion.svg>
-    </>
-  )
-}
-
-function Field({ label, hint, ...rest }) {
-  return (
-    <label className="block">
-      <span className="mb-1.5 flex items-center justify-between text-sm font-semibold text-ink">
+    <div>
+      <label htmlFor={id} className="mb-1.5 block text-sm font-semibold text-ink">
         {label}
-        {hint}
-      </span>
-      <input
-        /* No `outline-none` here: that removed the only keyboard-focus cue the field had.
-           The hover/focus border shift below is the pointer affordance, and the global
-           :focus-visible ring in index.css handles keyboard focus on top of it. */
-        className="w-full rounded-2xl border border-line bg-card/60 px-4 py-3.5 text-base text-ink shadow-[0_1px_2px_rgba(16,24,40,0.04)] backdrop-blur transition placeholder:text-muted focus:border-brand/50 focus:bg-card"
-        {...rest}
-      />
-    </label>
+      </label>
+      <div className="relative">
+        <input
+          ref={ref}
+          id={id}
+          /* No `outline-none`: the global :focus-visible ring in index.css is the keyboard cue,
+             and the border shift below is the pointer one. */
+          className={`h-12 w-full rounded-xl border border-line bg-card px-4 text-md text-ink transition-colors placeholder:text-muted/70 hover:border-muted/50 focus:border-brand ${
+            trailing ? 'pr-16' : ''
+          }`}
+          {...rest}
+        />
+        {trailing}
+      </div>
+    </div>
+  )
+})
+
+function ShowToggle({ shown, onToggle }) {
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      aria-label={shown ? 'Hide password' : 'Show password'}
+      className="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg px-2.5 py-1.5 text-sm font-semibold text-ink-soft transition-colors hover:bg-panel hover:text-ink"
+    >
+      {shown ? 'Hide' : 'Show'}
+    </button>
   )
 }
 
-export default function Login() {
-  const [email, setEmail] = useState('')
+function ErrorNote({ id, children }) {
+  if (!children) return null
+  return (
+    <p id={id} role="alert" className="rounded-xl bg-danger-soft px-4 py-2.5 text-base font-medium text-danger">
+      {children}
+    </p>
+  )
+}
+
+function SubmitButton({ loading, children, busyLabel }) {
+  return (
+    <button
+      type="submit"
+      disabled={loading}
+      className="flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-brand-strong text-md font-semibold text-on-brand transition hover:opacity-90 disabled:cursor-progress disabled:opacity-70"
+    >
+      {loading && (
+        <span aria-hidden="true" className="h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent" />
+      )}
+      {loading ? busyLabel : children}
+    </button>
+  )
+}
+
+function TextButton({ children, ...rest }) {
+  return (
+    <button
+      type="button"
+      className="rounded-lg px-1 text-sm font-semibold text-brand-strong underline-offset-2 hover:underline disabled:cursor-default disabled:text-muted disabled:no-underline"
+      {...rest}
+    >
+      {children}
+    </button>
+  )
+}
+
+function Heading({ title, children }) {
+  return (
+    <div className="text-center">
+      <Brand size="lg" className="justify-center" />
+      <h1 className="mt-7 font-display text-2xl font-semibold text-ink">{title}</h1>
+      <p className="mx-auto mt-1.5 max-w-[22rem] text-base text-muted">{children}</p>
+    </div>
+  )
+}
+
+/** The limiter answers 429 with no message of its own, and a request that never reached the
+ *  server has no response at all; each gets words that say which it was. */
+function messageFor(err, fallback) {
+  return (
+    err.response?.data?.message
+    ?? (err.response?.status === 429
+      ? 'Too many attempts. Wait a minute, then try again.'
+      : err.response
+        ? fallback
+        : "Couldn't reach Frontly. Check your connection and try again.")
+  )
+}
+
+function SignIn({ email, setEmail, rememberMe, setRememberMe, onSignedIn, onMustChange, onForgot, notice }) {
   const [password, setPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)
-  // Ticked by default: most people sign in on their own machine. Clearing it makes the refresh
-  // cookie a session cookie, so closing the browser signs out — see AuthController.
-  const [rememberMe, setRememberMe] = useState(true)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
-  const setSession = useAuthStore((s) => s.setSession)
-  const navigate = useNavigate()
+  // Caps Lock is the commonest reason a correct password is refused, and a masked field hides it.
+  const [capsLock, setCapsLock] = useState(false)
+  const uid = useId()
+  const ids = { email: `${uid}-email`, password: `${uid}-password`, error: `${uid}-error` }
 
   const submit = async (e) => {
     e.preventDefault()
@@ -249,127 +125,433 @@ export default function Login() {
       // Through the shared client: it carries withCredentials for the httpOnly refresh cookie
       // and seals the body, which matters most here — this is the request with the password in it.
       const { data } = await api.post('/auth/login', { email, password, rememberMe })
-      const { accessToken, user } = data.data
-      setSession(user, accessToken)
-      navigate('/')
+      // A temporary password from a reset email signs in only as far as choosing a new one.
+      if (data.data?.requiresPasswordChange) onMustChange(data.data)
+      else onSignedIn(data.data)
     } catch (err) {
-      setError(err.response?.data?.message ?? 'Seems like something went wrong. Please try again.')
+      setError(messageFor(err, "Couldn't sign in. Please try again."))
     } finally {
       setLoading(false)
     }
   }
 
   return (
-    <div className="relative grid min-h-screen place-items-center overflow-hidden p-4 lg:p-0">
-      {/* ambient colour behind the glass */}
-      <div className="pointer-events-none absolute -left-32 top-[-10%] h-[420px] w-[420px] rounded-full bg-lavender opacity-70 blur-[120px]" />
-      <div className="pointer-events-none absolute -right-24 bottom-[-15%] h-[460px] w-[460px] rounded-full bg-mint opacity-70 blur-[130px]" />
-      <div className="pointer-events-none absolute left-1/3 top-1/2 h-[320px] w-[320px] rounded-full bg-cream opacity-60 blur-[120px]" />
+    <>
+      <Heading title="Sign in to your account">Enter your email and password to continue.</Heading>
 
-      <motion.div
-        initial={{ opacity: 0, y: 18 }}
-        animate={{ opacity: 1, y: 0 }}
-        transition={{ duration: 0.5, ease: 'easeOut' }}
-        className="relative flex w-full max-w-[1440px] flex-col overflow-hidden rounded-[24px] border border-line/60 bg-card/55 p-3 shadow-[0_30px_80px_-20px_rgba(16,24,40,0.25)] backdrop-blur-2xl lg:h-[85vh] lg:min-h-[600px] lg:w-[90vw] lg:flex-row lg:p-4"
+      {notice && (
+        <p role="status" className="mt-6 rounded-xl bg-brand-soft px-4 py-2.5 text-center text-sm font-medium text-ink">
+          {notice}
+        </p>
+      )}
+
+      <form onSubmit={submit} className="mt-8 space-y-4">
+        <Field
+          id={ids.email}
+          label="Email"
+          type="email"
+          value={email}
+          onChange={(e) => setEmail(e.target.value)}
+          placeholder="you@company.com"
+          autoComplete="email"
+          inputMode="email"
+          autoCapitalize="none"
+          autoCorrect="off"
+          spellCheck={false}
+          enterKeyHint="next"
+          aria-describedby={error ? ids.error : undefined}
+          required
+        />
+
+        <Field
+          id={ids.password}
+          label="Password"
+          type={showPassword ? 'text' : 'password'}
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+          placeholder={notice ? 'Your temporary password' : 'Your password'}
+          autoComplete="current-password"
+          enterKeyHint="go"
+          onKeyUp={(e) => setCapsLock(e.getModifierState?.('CapsLock') ?? false)}
+          onBlur={() => setCapsLock(false)}
+          aria-describedby={error ? ids.error : undefined}
+          // Arriving from "Check your email", the email is already filled in; the code goes here.
+          autoFocus={Boolean(notice && email)}
+          required
+          trailing={<ShowToggle shown={showPassword} onToggle={() => setShowPassword((v) => !v)} />}
+        />
+
+        {capsLock && (
+          <p role="status" className="-mt-1 text-sm font-medium text-[var(--color-warn)]">
+            Caps Lock is on.
+          </p>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+          <label className="flex w-fit cursor-pointer items-center gap-2 text-base text-ink-soft">
+            <input
+              type="checkbox"
+              className="h-4 w-4 cursor-pointer rounded border-line accent-[var(--color-brand-strong)]"
+              checked={rememberMe}
+              onChange={(e) => setRememberMe(e.target.checked)}
+            />
+            Keep me signed in
+          </label>
+          <TextButton onClick={onForgot}>Forgot password?</TextButton>
+        </div>
+
+        <ErrorNote id={ids.error}>{error}</ErrorNote>
+
+        <SubmitButton loading={loading} busyLabel="Signing in…">Sign in</SubmitButton>
+      </form>
+    </>
+  )
+}
+
+function Forgot({ email, setEmail, onSent, onBack }) {
+  const [error, setError] = useState('')
+  const [loading, setLoading] = useState(false)
+  const uid = useId()
+
+  const submit = async (e) => {
+    e.preventDefault()
+    setLoading(true)
+    setError('')
+    try {
+      await api.post('/auth/forgot-password', { email })
+      onSent()
+    } catch (err) {
+      setError(messageFor(err, "Couldn't send the email. Please try again."))
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  return (
+    <>
+      <Heading title="Reset your password">
+        Enter the email you sign in with and we&rsquo;ll send you a temporary password.
+      </Heading>
+
+      <form onSubmit={submit} className="mt-8 space-y-4">
+        <Field
+          id={`${uid}-email`}
+          label="Email"
+          type="email"
+          value={email}
+          onChange={(e) => setEmail(e.target.value)}
+          placeholder="you@company.com"
+          autoComplete="email"
+          inputMode="email"
+          autoCapitalize="none"
+          autoCorrect="off"
+          spellCheck={false}
+          enterKeyHint="send"
+          autoFocus
+          aria-describedby={error ? `${uid}-error` : undefined}
+          required
+        />
+
+        <ErrorNote id={`${uid}-error`}>{error}</ErrorNote>
+
+        <SubmitButton loading={loading} busyLabel="Sending…">Email me a temporary password</SubmitButton>
+      </form>
+
+      <p className="mt-6 text-center">
+        <TextButton onClick={onBack}>Back to sign in</TextButton>
+      </p>
+    </>
+  )
+}
+
+function Sent({ email, onContinue }) {
+  const [wait, setWait] = useState(RESEND_SECONDS)
+  const [resending, setResending] = useState(false)
+  const [note, setNote] = useState('')
+
+  useEffect(() => {
+    if (wait <= 0) return undefined
+    const t = setTimeout(() => setWait((w) => w - 1), 1000)
+    return () => clearTimeout(t)
+  }, [wait])
+
+  const resend = async () => {
+    setResending(true)
+    setNote('')
+    try {
+      await api.post('/auth/forgot-password', { email })
+      setNote('Sent again. Use the newest email — earlier codes stop working.')
+    } catch (err) {
+      setNote(messageFor(err, "Couldn't send it again. Please try in a minute."))
+    } finally {
+      setResending(false)
+      setWait(RESEND_SECONDS)
+    }
+  }
+
+  return (
+    <div className="text-center">
+      <Brand size="lg" className="justify-center" />
+      <span className="mx-auto mt-7 grid h-14 w-14 place-items-center rounded-2xl bg-brand-soft text-brand-strong">
+        <svg aria-hidden="true" viewBox="0 0 24 24" className="h-7 w-7" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+          <rect x="3" y="5" width="18" height="14" rx="2.5" />
+          <path d="m4 7 8 6 8-6" />
+        </svg>
+      </span>
+      <h1 className="mt-5 font-display text-2xl font-semibold text-ink">Check your email</h1>
+      <p className="mx-auto mt-2 max-w-[22rem] text-base leading-relaxed text-ink-soft">
+        If <span className="font-semibold text-ink break-all">{email}</span> has an account, a 10-digit temporary
+        password is on its way. It works once and expires in 1 hour.
+      </p>
+
+      <button
+        type="button"
+        onClick={onContinue}
+        autoFocus
+        className="mt-7 flex h-12 w-full items-center justify-center rounded-xl bg-brand-strong text-md font-semibold text-on-brand transition hover:opacity-90"
       >
-        {/* ── Left: login form ─────────────────────────────────────── */}
-        <div className="flex w-full flex-col overflow-y-auto px-4 pb-4 pt-[30px] sm:px-8 lg:w-[45%] lg:px-12">
-          <div className="flex items-center">
-            <img src="/logo.png" alt="Frontly" className="h-10 w-auto object-contain" />
-          </div>
+        Sign in with the temporary password
+      </button>
 
-          <div className="my-auto w-full max-w-[400px] py-10">
-            <h1 className="font-display text-4xl font-bold leading-[1.15] text-ink">Login to Frontly!</h1>
-            <p className="mt-2 text-base text-muted">Please enter log in details below</p>
+      <p className="mt-5 text-sm text-muted">
+        Nothing yet? Check your spam folder, or{' '}
+        <TextButton onClick={resend} disabled={wait > 0 || resending}>
+          {resending ? 'sending…' : wait > 0 ? `send another in ${wait}s` : 'send another'}
+        </TextButton>
+      </p>
+      {note && (
+        <p role="status" className="mt-2 text-sm font-medium text-ink-soft">
+          {note}
+        </p>
+      )}
+    </div>
+  )
+}
 
-            <form onSubmit={submit} className="mt-8 space-y-4">
-              <Field
-                label="Email"
-                type="email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="you@company.com"
-                autoComplete="email"
-                required
-              />
+function Rule({ ok, children }) {
+  return (
+    <li className={`flex items-center gap-2 text-sm ${ok ? 'text-ink' : 'text-muted'}`}>
+      <span
+        aria-hidden="true"
+        className={`grid h-4 w-4 place-items-center rounded-full ${ok ? 'bg-brand-strong text-on-brand' : 'border border-line'}`}
+      >
+        {ok && (
+          <svg viewBox="0 0 12 12" className="h-2.5 w-2.5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <path d="m2.5 6.2 2.3 2.3 4.7-4.9" />
+          </svg>
+        )}
+      </span>
+      {children}
+      <span className="sr-only">{ok ? '(done)' : '(not yet)'}</span>
+    </li>
+  )
+}
 
-              <div className="relative">
-                <Field
-                  label="Password"
-                  type={showPassword ? 'text' : 'password'}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="••••••••"
-                  autoComplete="current-password"
-                  required
+function ChangePassword({ change, rememberMe, onSignedIn, onRestart }) {
+  const [password, setPassword] = useState('')
+  const [confirm, setConfirm] = useState('')
+  const [show, setShow] = useState(false)
+  const [error, setError] = useState('')
+  const [expired, setExpired] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const confirmRef = useRef(null)
+  const uid = useId()
+
+  const longEnough = password.length >= MIN_PASSWORD
+  const matches = confirm.length > 0 && password === confirm
+  // A complaint about what was typed goes as soon as it is retyped; an expired reset stays said.
+  const edit = (set) => (e) => {
+    set(e.target.value)
+    if (!expired) setError('')
+  }
+  const firstName = change.user?.fullName?.trim().split(/\s+/)[0]
+
+  const submit = async (e) => {
+    e.preventDefault()
+    setError('')
+    if (!longEnough) return setError(`Use at least ${MIN_PASSWORD} characters.`)
+    if (!matches) {
+      confirmRef.current?.focus()
+      return setError("The two passwords don't match.")
+    }
+    setLoading(true)
+    try {
+      const { data } = await api.post('/auth/complete-reset', {
+        changeToken: change.changeToken,
+        newPassword: password,
+        rememberMe,
+      })
+      onSignedIn(data.data)
+    } catch (err) {
+      const message = messageFor(err, "Couldn't save your new password. Please try again.")
+      setExpired(/expired/i.test(message))
+      setError(message)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  return (
+    <>
+      <Heading title="Choose a new password">
+        {firstName ? `Hi ${firstName}, you` : 'You'} signed in with a temporary password. Set your own to finish
+        signing in &mdash; the temporary one won&rsquo;t work again.
+      </Heading>
+
+      <form onSubmit={submit} className="mt-8 space-y-4">
+        {/* Tells a password manager which account the new password belongs to. */}
+        <input type="email" name="username" autoComplete="username" value={change.user?.email ?? ''} readOnly hidden />
+
+        <Field
+          id={`${uid}-new`}
+          label="New password"
+          type={show ? 'text' : 'password'}
+          value={password}
+          onChange={edit(setPassword)}
+          placeholder={`At least ${MIN_PASSWORD} characters`}
+          autoComplete="new-password"
+          enterKeyHint="next"
+          maxLength={100}
+          autoFocus
+          aria-describedby={`${uid}-rules${error ? ` ${uid}-error` : ''}`}
+          required
+          trailing={<ShowToggle shown={show} onToggle={() => setShow((v) => !v)} />}
+        />
+
+        <Field
+          id={`${uid}-confirm`}
+          ref={confirmRef}
+          label="Confirm new password"
+          type={show ? 'text' : 'password'}
+          value={confirm}
+          onChange={edit(setConfirm)}
+          placeholder="Type it again"
+          autoComplete="new-password"
+          enterKeyHint="done"
+          maxLength={100}
+          aria-describedby={error ? `${uid}-error` : undefined}
+          required
+        />
+
+        <ul id={`${uid}-rules`} className="space-y-1.5 rounded-xl bg-panel px-4 py-3">
+          <Rule ok={longEnough}>At least {MIN_PASSWORD} characters</Rule>
+          <Rule ok={matches}>Both passwords match</Rule>
+        </ul>
+
+        <ErrorNote id={`${uid}-error`}>{error}</ErrorNote>
+
+        {expired ? (
+          <button
+            type="button"
+            onClick={onRestart}
+            className="flex h-12 w-full items-center justify-center rounded-xl bg-brand-strong text-md font-semibold text-on-brand transition hover:opacity-90"
+          >
+            Get a new temporary password
+          </button>
+        ) : (
+          <SubmitButton loading={loading} busyLabel="Saving…">Save password and sign in</SubmitButton>
+        )}
+      </form>
+
+      <p className="mt-5 text-center text-sm text-muted">
+        For your security this step expires 15 minutes after you signed in.
+      </p>
+    </>
+  )
+}
+
+export default function Login() {
+  // signin → forgot → sent → signin (with the code) → change → the app
+  const [view, setView] = useState('signin')
+  const [email, setEmail] = useState('')
+  // Ticked by default: most people sign in on their own machine. Clearing it makes the refresh
+  // cookie a session cookie, so closing the browser signs out — see AuthController.
+  const [rememberMe, setRememberMe] = useState(true)
+  const [change, setChange] = useState(null)
+  const [notice, setNotice] = useState('')
+  const setSession = useAuthStore((s) => s.setSession)
+  const signedIn = useAuthStore((s) => Boolean(s.user))
+  const navigate = useNavigate()
+
+  const finish = ({ accessToken, user }) => {
+    setSession(user, accessToken)
+    navigate('/')
+  }
+
+  // Someone already signed in who opens /login (a bookmark, the back button) belongs in the app.
+  if (signedIn) return <Navigate to="/" replace />
+
+  const go = (next) => {
+    setView(next)
+    if (next !== 'signin') setNotice('')
+  }
+
+  return (
+    <div className="grid min-h-dvh place-items-center bg-page px-4 pb-[max(2.5rem,env(safe-area-inset-bottom))] pt-[max(2.5rem,env(safe-area-inset-top))]">
+      <div className="w-full max-w-[420px]">
+        <motion.main
+          initial={{ opacity: 0, y: 8 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.3, ease: 'easeOut' }}
+          /* A still card. It used to scale up and light its border whenever the pointer crossed
+             it, which moved the fields under a cursor on its way to them. */
+          className="w-full rounded-[24px] border border-line bg-card px-6 py-9 shadow-[0_24px_60px_-28px_rgba(16,24,40,0.3)] sm:px-10"
+        >
+          <AnimatePresence mode="wait" initial={false}>
+            <motion.div
+              key={view}
+              initial={{ opacity: 0, x: 12 }}
+              animate={{ opacity: 1, x: 0 }}
+              exit={{ opacity: 0, x: -12 }}
+              transition={{ duration: 0.18, ease: 'easeOut' }}
+            >
+              {view === 'signin' && (
+                <SignIn
+                  email={email}
+                  setEmail={setEmail}
+                  rememberMe={rememberMe}
+                  setRememberMe={setRememberMe}
+                  notice={notice}
+                  onSignedIn={finish}
+                  onMustChange={(data) => {
+                    setChange(data)
+                    go('change')
+                  }}
+                  onForgot={() => go('forgot')}
                 />
-                <button
-                  type="button"
-                  onClick={() => setShowPassword((v) => !v)}
-                  aria-label={showPassword ? 'Hide password' : 'Show password'}
-                  className="absolute right-4 top-[38px] text-xs font-semibold text-muted transition hover:text-ink"
-                >
-                  {showPassword ? 'Hide' : 'Show'}
-                </button>
-              </div>
-
-              <div className="flex items-center justify-between pt-1">
-                <label className="flex items-center gap-2 text-sm text-ink-soft">
-                  <input
-                    type="checkbox"
-                    className="h-4 w-4 rounded border-line accent-[var(--color-brand-strong)]"
-                    checked={rememberMe}
-                    onChange={(e) => setRememberMe(e.target.checked)}
-                  />
-                  Keep me signed in
-                </label>
-               
-              </div>
-
-              {error && (
-                <p className="rounded-2xl bg-red-100/80 px-4 py-2.5 text-sm font-medium text-red-700">{error}</p>
               )}
+              {view === 'forgot' && <Forgot email={email} setEmail={setEmail} onSent={() => go('sent')} onBack={() => go('signin')} />}
+              {view === 'sent' && (
+                <Sent
+                  email={email}
+                  onContinue={() => {
+                    setNotice('Enter the 10-digit temporary password from the email.')
+                    setView('signin')
+                  }}
+                />
+              )}
+              {view === 'change' && change && (
+                <ChangePassword
+                  change={change}
+                  rememberMe={rememberMe}
+                  onSignedIn={finish}
+                  onRestart={() => {
+                    setChange(null)
+                    go('forgot')
+                  }}
+                />
+              )}
+            </motion.div>
+          </AnimatePresence>
+        </motion.main>
 
-              <button
-                type="submit"
-                disabled={loading}
-                className="w-full rounded-2xl bg-brand-strong py-3.5 text-base font-semibold text-on-brand shadow-[0_10px_24px_-12px_var(--color-brand-strong)] transition hover:opacity-90 disabled:opacity-60"
-              >
-                {loading ? 'Signing in…' : 'Sign in'}
-              </button>
-
-            </form>
-          </div>
-        </div>
-
-        {/* ── Right: promotional hero ──────────────────────────────── */}
-        {/* Deliberately dark in both themes — it is a promo panel, not a surface. The
-            charcoal carries a little of the brand teal so it sits with the logo above it
-            rather than reading as a neutral black rectangle. */}
-        <div className="relative hidden w-[55%] overflow-hidden rounded-[28px] bg-[#0e2229] lg:block">
-          <HeroPattern />
-          <FloatingProps />
-
-          <div className="relative flex h-full flex-col">
-            <div className="min-h-0 flex-1 px-10 pt-8">
-              <HeroCharacter />
-            </div>
-            <div className="px-12 pb-10 text-center">
-              <h2 className="font-display text-3xl font-bold leading-tight text-white">
-                Never miss another call.
-              </h2>
-              <p className="mx-auto mt-2.5 max-w-[420px] text-base leading-relaxed text-white/55">
-                Your AI receptionist answers, books and follows up — around the clock, in your brand's voice.
-              </p>
-              <div className="mt-6 flex items-center justify-center gap-2">
-                <span className="h-1.5 w-7 rounded-full bg-white" />
-                <span className="h-1.5 w-1.5 rounded-full bg-white/30" />
-                <span className="h-1.5 w-1.5 rounded-full bg-white/30" />
-              </div>
-            </div>
-          </div>
-        </div>
-      </motion.div>
+        <p className="mt-6 text-center text-sm text-muted">
+          New to Frontly?{' '}
+          <a href="https://frontly.org/#demo" className="font-semibold text-brand-strong underline-offset-2 hover:underline">
+            Request a demo
+          </a>
+        </p>
+      </div>
     </div>
   )
 }

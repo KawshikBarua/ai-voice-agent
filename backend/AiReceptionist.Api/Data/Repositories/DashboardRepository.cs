@@ -165,46 +165,46 @@ public class DashboardRepository : IDashboardRepository
 
         var stats = await conn.QuerySingleAsync<DashboardStats>($@"
             SELECT
-              (SELECT COUNT(*) FROM Appointments WHERE OrganizationId=@orgId AND IsDeleted=0
+              (SELECT COUNT(*) FROM Appointments WHERE OrganizationId=@orgId AND IsDeleted = false
                  AND StartAt >= @todayStartUtc AND StartAt < @todayEndUtc AND Status NOT IN ('Cancelled')) AS TodaysAppointments,
-              (SELECT COUNT(*) FROM Appointments WHERE OrganizationId=@orgId AND IsDeleted=0
-                 AND StartAt > GETUTCDATE() AND Status IN ('Scheduled','Confirmed')) AS UpcomingAppointments,
-              (SELECT COUNT(*) FROM Appointments WHERE OrganizationId=@orgId AND IsDeleted=0
+              (SELECT COUNT(*) FROM Appointments WHERE OrganizationId=@orgId AND IsDeleted = false
+                 AND StartAt > (now() AT TIME ZONE 'utc') AND Status IN ('Scheduled','Confirmed')) AS UpcomingAppointments,
+              (SELECT COUNT(*) FROM Appointments WHERE OrganizationId=@orgId AND IsDeleted = false
                  AND Status = 'Cancelled') AS CancelledAppointments,
-              (SELECT COUNT(*) FROM CallLogs WHERE OrganizationId=@orgId AND IsDeleted=0 AND Status='Missed') AS MissedCalls,
-              (SELECT COUNT(*) FROM CallLogs WHERE OrganizationId=@orgId AND IsDeleted=0) AS TotalCalls,
-              (SELECT COUNT(*) FROM CallLogs WHERE OrganizationId=@orgId AND IsDeleted=0
+              (SELECT COUNT(*) FROM CallLogs WHERE OrganizationId=@orgId AND IsDeleted = false AND Status='Missed') AS MissedCalls,
+              (SELECT COUNT(*) FROM CallLogs WHERE OrganizationId=@orgId AND IsDeleted = false) AS TotalCalls,
+              (SELECT COUNT(*) FROM CallLogs WHERE OrganizationId=@orgId AND IsDeleted = false
                  AND Status IN ('Completed','Transferred')) AS AiHandledCalls,
-              (SELECT COUNT(*) FROM Customers WHERE OrganizationId=@orgId AND IsDeleted=0 AND TotalVisits > 1) AS ReturningCustomers,
-              (SELECT ISNULL(SUM(Amount),0) FROM Appointments WHERE OrganizationId=@orgId AND IsDeleted=0 AND PaymentStatus='Paid') AS Revenue,
-              (SELECT ISNULL(SUM(Amount),0) FROM Appointments WHERE OrganizationId=@orgId AND IsDeleted=0
+              (SELECT COUNT(*) FROM Customers WHERE OrganizationId=@orgId AND IsDeleted = false AND TotalVisits > 1) AS ReturningCustomers,
+              (SELECT COALESCE(SUM(Amount),0) FROM Appointments WHERE OrganizationId=@orgId AND IsDeleted = false AND PaymentStatus='Paid') AS Revenue,
+              (SELECT COALESCE(SUM(Amount),0) FROM Appointments WHERE OrganizationId=@orgId AND IsDeleted = false
                  AND PaymentStatus='Unpaid' AND Status NOT IN ('Cancelled')) AS OutstandingPayments,
 
-              (SELECT COUNT(*) FROM CallLogs WHERE OrganizationId=@orgId AND IsDeleted=0
+              (SELECT COUNT(*) FROM CallLogs WHERE OrganizationId=@orgId AND IsDeleted = false
                  AND StartedAt >= @todayStartUtc AND StartedAt < @todayEndUtc) AS CallsToday,
-              (SELECT COUNT(*) FROM CallLogs WHERE OrganizationId=@orgId AND IsDeleted=0
+              (SELECT COUNT(*) FROM CallLogs WHERE OrganizationId=@orgId AND IsDeleted = false
                  AND StartedAt >= @yesterdayStartUtc AND StartedAt < @todayStartUtc) AS CallsYesterday,
-              (SELECT COUNT(*) FROM CallLogs WHERE OrganizationId=@orgId AND IsDeleted=0 AND Status='Missed'
+              (SELECT COUNT(*) FROM CallLogs WHERE OrganizationId=@orgId AND IsDeleted = false AND Status='Missed'
                  AND StartedAt >= @todayStartUtc AND StartedAt < @todayEndUtc) AS MissedCallsToday,
-              (SELECT ISNULL(AVG(CAST(DurationSeconds AS FLOAT)),0) FROM CallLogs
-                 WHERE OrganizationId=@orgId AND IsDeleted=0 AND DurationSeconds > 0) AS AvgCallSeconds,
+              (SELECT COALESCE(AVG(CAST(DurationSeconds AS FLOAT)),0) FROM CallLogs
+                 WHERE OrganizationId=@orgId AND IsDeleted = false AND DurationSeconds > 0) AS AvgCallSeconds,
 
               -- Exact talk time rounded up once, through the invoice's own expression, so no tile
               -- on this page can count a minute differently from the bill.
               (SELECT {BillingSchema.MinutesExpression} FROM CallLogs
-                 WHERE OrganizationId=@orgId AND IsDeleted=0) AS MinutesUsedTotal,
+                 WHERE OrganizationId=@orgId AND IsDeleted = false) AS MinutesUsedTotal,
               (SELECT {BillingSchema.SecondsExpression} FROM CallLogs
-                 WHERE OrganizationId=@orgId AND IsDeleted=0) AS SecondsUsedTotal,
+                 WHERE OrganizationId=@orgId AND IsDeleted = false) AS SecondsUsedTotal,
               (SELECT {BillingSchema.MinutesExpression} FROM CallLogs
-                 WHERE OrganizationId=@orgId AND IsDeleted=0
+                 WHERE OrganizationId=@orgId AND IsDeleted = false
                    AND StartedAt >= @todayStartUtc AND StartedAt < @todayEndUtc) AS MinutesUsedToday,
               (SELECT {BillingSchema.SecondsExpression} FROM CallLogs
-                 WHERE OrganizationId=@orgId AND IsDeleted=0
+                 WHERE OrganizationId=@orgId AND IsDeleted = false
                    AND StartedAt >= @todayStartUtc AND StartedAt < @todayEndUtc) AS SecondsUsedToday,
 
-              (SELECT ISNULL(SUM(Amount),0) FROM Appointments WHERE OrganizationId=@orgId AND IsDeleted=0
+              (SELECT COALESCE(SUM(Amount),0) FROM Appointments WHERE OrganizationId=@orgId AND IsDeleted = false
                  AND PaymentStatus='Paid' AND StartAt >= @monthStartUtc AND StartAt < @monthEndUtc) AS RevenueThisMonth,
-              (SELECT ISNULL(SUM(Amount),0) FROM Appointments WHERE OrganizationId=@orgId AND IsDeleted=0
+              (SELECT COALESCE(SUM(Amount),0) FROM Appointments WHERE OrganizationId=@orgId AND IsDeleted = false
                  AND PaymentStatus='Paid' AND StartAt >= @lastMonthStartUtc AND StartAt < @monthStartUtc) AS RevenueLastMonth,
               (SELECT Currency FROM Organizations WHERE Id=@orgId) AS Currency",
             new
@@ -219,68 +219,69 @@ public class DashboardRepository : IDashboardRepository
             });
 
         stats.CallsPerMonth = await conn.QueryAsync<MonthlyPoint>(@"
-            SELECT MONTH(DATEADD(minute, @offset, StartedAt)) AS Month, COUNT(*) AS Value FROM CallLogs
-            WHERE OrganizationId=@orgId AND IsDeleted=0 AND StartedAt >= @yearStartUtc AND StartedAt < @yearEndUtc
-            GROUP BY MONTH(DATEADD(minute, @offset, StartedAt)) ORDER BY Month",
+            SELECT EXTRACT(MONTH FROM (StartedAt + make_interval(mins => @offset)))::int AS Month, COUNT(*) AS Value FROM CallLogs
+            WHERE OrganizationId=@orgId AND IsDeleted = false AND StartedAt >= @yearStartUtc AND StartedAt < @yearEndUtc
+            GROUP BY 1 ORDER BY 1",
             new { orgId, offset = w.OffsetMinutes, yearStartUtc = w.YearStartUtc, yearEndUtc = w.YearEndUtc });
 
         stats.BookingsPerMonth = await conn.QueryAsync<MonthlyPoint>(@"
-            SELECT MONTH(DATEADD(minute, @offset, CreatedAt)) AS Month, COUNT(*) AS Value FROM Appointments
-            WHERE OrganizationId=@orgId AND IsDeleted=0 AND CreatedAt >= @yearStartUtc AND CreatedAt < @yearEndUtc
-            GROUP BY MONTH(DATEADD(minute, @offset, CreatedAt)) ORDER BY Month",
+            SELECT EXTRACT(MONTH FROM (CreatedAt + make_interval(mins => @offset)))::int AS Month, COUNT(*) AS Value FROM Appointments
+            WHERE OrganizationId=@orgId AND IsDeleted = false AND CreatedAt >= @yearStartUtc AND CreatedAt < @yearEndUtc
+            GROUP BY 1 ORDER BY 1",
             new { orgId, offset = w.OffsetMinutes, yearStartUtc = w.YearStartUtc, yearEndUtc = w.YearEndUtc });
 
         // Revenue is booked to the month the appointment happens in, matching the
         // "revenue this month" tile above.
         stats.RevenuePerMonth = await conn.QueryAsync<MonthlyAmount>(@"
-            SELECT MONTH(DATEADD(minute, @offset, StartAt)) AS Month, ISNULL(SUM(Amount),0) AS Value
+            SELECT EXTRACT(MONTH FROM (StartAt + make_interval(mins => @offset)))::int AS Month, COALESCE(SUM(Amount),0) AS Value
             FROM Appointments
-            WHERE OrganizationId=@orgId AND IsDeleted=0 AND PaymentStatus='Paid'
+            WHERE OrganizationId=@orgId AND IsDeleted = false AND PaymentStatus='Paid'
               AND StartAt >= @yearStartUtc AND StartAt < @yearEndUtc
-            GROUP BY MONTH(DATEADD(minute, @offset, StartAt)) ORDER BY Month",
+            GROUP BY 1 ORDER BY 1",
             new { orgId, offset = w.OffsetMinutes, yearStartUtc = w.YearStartUtc, yearEndUtc = w.YearEndUtc });
 
         stats.CallOutcomesPerMonth = await conn.QueryAsync<CallOutcomePoint>(@"
-            SELECT MONTH(DATEADD(minute, @offset, StartedAt)) AS Month,
+            SELECT EXTRACT(MONTH FROM (StartedAt + make_interval(mins => @offset)))::int AS Month,
                    SUM(CASE WHEN Status='Completed'   THEN 1 ELSE 0 END) AS Handled,
                    SUM(CASE WHEN Status='Transferred' THEN 1 ELSE 0 END) AS Transferred,
                    SUM(CASE WHEN Status='Missed'      THEN 1 ELSE 0 END) AS Missed
             FROM CallLogs
-            WHERE OrganizationId=@orgId AND IsDeleted=0 AND StartedAt >= @yearStartUtc AND StartedAt < @yearEndUtc
-            GROUP BY MONTH(DATEADD(minute, @offset, StartedAt)) ORDER BY Month",
+            WHERE OrganizationId=@orgId AND IsDeleted = false AND StartedAt >= @yearStartUtc AND StartedAt < @yearEndUtc
+            GROUP BY 1 ORDER BY 1",
             new { orgId, offset = w.OffsetMinutes, yearStartUtc = w.YearStartUtc, yearEndUtc = w.YearEndUtc });
 
         stats.CallsPerDay = await conn.QueryAsync<DailyCallPoint>($@"
-            SELECT CAST(DATEADD(minute, @offset, StartedAt) AS DATE) AS [Date],
+            SELECT (StartedAt + make_interval(mins => @offset))::date AS Date,
                    SUM(CASE WHEN Status='Completed'   THEN 1 ELSE 0 END) AS Handled,
                    SUM(CASE WHEN Status='Transferred' THEN 1 ELSE 0 END) AS Transferred,
                    SUM(CASE WHEN Status='Missed'      THEN 1 ELSE 0 END) AS Missed,
                    {BillingSchema.MinutesExpression} AS Minutes
             FROM CallLogs
-            WHERE OrganizationId=@orgId AND IsDeleted=0 AND StartedAt >= @since30Utc AND StartedAt < @todayEndUtc
-            GROUP BY CAST(DATEADD(minute, @offset, StartedAt) AS DATE)
-            ORDER BY [Date]",
+            WHERE OrganizationId=@orgId AND IsDeleted = false AND StartedAt >= @since30Utc AND StartedAt < @todayEndUtc
+            GROUP BY 1
+            ORDER BY 1",
             new { orgId, offset = w.OffsetMinutes, since30Utc, todayEndUtc = w.TodayEndUtc });
 
         stats.CallsByHour = await conn.QueryAsync<HourlyPoint>(@"
-            SELECT DATEPART(hour, DATEADD(minute, @offset, StartedAt)) AS Hour, COUNT(*) AS Value
+            SELECT EXTRACT(HOUR FROM (StartedAt + make_interval(mins => @offset)))::int AS Hour, COUNT(*) AS Value
             FROM CallLogs
-            WHERE OrganizationId=@orgId AND IsDeleted=0 AND StartedAt >= @since30Utc AND StartedAt < @todayEndUtc
-            GROUP BY DATEPART(hour, DATEADD(minute, @offset, StartedAt)) ORDER BY Hour",
+            WHERE OrganizationId=@orgId AND IsDeleted = false AND StartedAt >= @since30Utc AND StartedAt < @todayEndUtc
+            GROUP BY 1 ORDER BY 1",
             new { orgId, offset = w.OffsetMinutes, since30Utc, todayEndUtc = w.TodayEndUtc });
 
         // Closures the business has ahead of it, with the appointments already sitting on
         // those days — the number that turns a reminder into an action.
         stats.UpcomingHolidays = (await conn.QueryAsync<UpcomingHoliday>(@"
-            SELECT TOP (5) h.[Date], h.Name,
-                   DATEDIFF(day, @todayLocal, h.[Date]) AS DaysAway,
+            SELECT h.Date, h.Name,
+                   (h.Date - CAST(@todayLocal AS date)) AS DaysAway,
                    (SELECT COUNT(*) FROM Appointments a
-                     WHERE a.OrganizationId = h.OrganizationId AND a.IsDeleted = 0
+                     WHERE a.OrganizationId = h.OrganizationId AND a.IsDeleted = false
                        AND a.Status NOT IN ('Cancelled')
-                       AND CAST(DATEADD(minute, @offset, a.StartAt) AS DATE) = h.[Date]) AS AppointmentsBooked
+                       AND (a.StartAt + make_interval(mins => @offset))::date = h.Date) AS AppointmentsBooked
             FROM Holidays h
-            WHERE h.OrganizationId=@orgId AND h.IsDeleted=0 AND h.[Date] >= @todayLocal
-            ORDER BY h.[Date]",
+            WHERE h.OrganizationId=@orgId AND h.IsDeleted = false AND h.Date >= @todayLocal
+            ORDER BY h.Date
+            LIMIT 5",
             new { orgId, offset = w.OffsetMinutes, todayLocal = w.TodayLocalDate })).ToList();
 
         await LoadSubscriptionAsync(conn, orgId, stats, w);
@@ -296,21 +297,16 @@ public class DashboardRepository : IDashboardRepository
         return stats;
     }
 
-    /// <summary>Plan and minutes balance. The subscription table belongs to the super admin
-    /// app: it may not exist yet in a tenant-only deployment, so a missing table simply means
-    /// "no plan on file" and the period falls back to the current calendar month.</summary>
+    /// <summary>Plan and minutes balance. An organization with no subscription row, or only the
+    /// placeholder row that holds a Stripe customer link, has "no plan on file" and the period
+    /// falls back to the current calendar month.</summary>
     private static async Task LoadSubscriptionAsync(
         System.Data.IDbConnection conn, int orgId, DashboardStats stats, StatsWindow w)
     {
-        // Two steps rather than one guarded batch: the column reference alone would fail to
-        // compile if the super admin app has never run against this database.
-        var planTableReady = await conn.ExecuteScalarAsync<int>(@"
-            SELECT CASE WHEN COL_LENGTH('OrganizationSubscriptions','IncludedMinutes') IS NULL
-                        THEN 0 ELSE 1 END");
-
-        var plan = planTableReady == 0 ? null : await conn.QuerySingleOrDefaultAsync<PlanRow>(@"
+        // The schema is shared by both apps and applied at start-up, so the table is always there.
+        var plan = await conn.QuerySingleOrDefaultAsync<PlanRow>(@"
             SELECT PlanName, BillingCycle, IncludedMinutes, CurrentPeriodStart, CurrentPeriodEnd,
-                   CASE WHEN PlanId IS NULL AND Amount = 0 AND IncludedMinutes = 0 THEN 0 ELSE 1 END AS HasPlan
+                   NOT (PlanId IS NULL AND Amount = 0 AND IncludedMinutes = 0) AS HasPlan
             FROM OrganizationSubscriptions WHERE OrganizationId = @orgId",
             new { orgId });
 

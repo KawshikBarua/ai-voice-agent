@@ -3,8 +3,10 @@ using System.Threading.RateLimiting;
 using AiReceptionist.Api.Common;
 using AiReceptionist.Api.Data;
 using AiReceptionist.Api.Data.Repositories;
+using AiReceptionist.Api.Data.Repositories.Interface;
 using AiReceptionist.Api.Middleware;
 using AiReceptionist.Api.Services;
+using AiReceptionist.Api.Services.Interface;
 using Lib.Net.Http.WebPush;
 using Lib.Net.Http.WebPush.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
@@ -31,6 +33,14 @@ if (args.Length > 0 && args[0].Equals("vapid", StringComparison.OrdinalIgnoreCas
     return;
 }
 
+// `-- secret-key` prints a new Secrets:EncryptionKey and exits (see SecretProtector).
+if (args.Length > 0 && args[0].Equals("secret-key", StringComparison.OrdinalIgnoreCase))
+{
+    Console.WriteLine("Add to appsettings.Local.json (git-ignored) or the host's settings, and back it up:");
+    Console.WriteLine($"  \"Secrets\": {{ \"EncryptionKey\": \"{SecretProtector.NewKey()}\" }}");
+    return;
+}
+
 // `dotnet run --project backend/AiReceptionist.Api -- seed-tenants` creates the client business
 // accounts and exits instead of serving. Unlike `vapid` above it cannot be handled here: it needs
 // the database schema and the geocoder, both of which come out of the host built below. So it is
@@ -49,8 +59,18 @@ var builder = WebApplication.CreateBuilder(
 // Git-ignored local secrets (e.g. LiveKit keys) — see appsettings.Local.json
 builder.Configuration.AddJsonFile("appsettings.Local.json", optional: true, reloadOnChange: true);
 
+// Request bodies here are small JSON documents; the framework default of about 30 MB is far more
+// than any of them needs. Set for Kestrel and for in-process IIS hosting.
+var maxBodyBytes = builder.Configuration.GetValue("Limits:MaxRequestBodyBytes", 1_048_576L);
+builder.WebHost.ConfigureKestrel(o => o.Limits.MaxRequestBodySize = maxBodyBytes);
+builder.Services.Configure<IISServerOptions>(o => o.MaxRequestBodySize = maxBodyBytes);
+
+// A malformed Secrets:EncryptionKey stops the start here rather than failing on first use.
+SecretProtector.ReadKey(builder.Configuration);
+
 // ---------- Services ----------
 builder.Services.AddControllers();
+builder.Services.AddSingleton<ILoginThrottle, LoginThrottle>();
 
 // Swagger is served in Development only (see the pipeline below), so only build the generator
 // there — production then has nothing registered that a stray UseSwagger() could expose.
@@ -106,6 +126,15 @@ builder.Services.AddScoped<ICallRecorder, CallRecorder>();
 builder.Services.AddHttpClient<ICallIntentService, CallIntentService>();
 builder.Services.AddHostedService<CallIntentWorker>();
 
+// Request log: every API call with its request and response, secrets masked (see
+// RequestLoggingMiddleware). Entries are queued in memory and written in batches by a background
+// writer, so logging never slows a request and a database hiccup costs log rows, not requests.
+builder.Services.Configure<RequestLoggingOptions>(builder.Configuration.GetSection(RequestLoggingOptions.Section));
+builder.Services.AddSingleton<IRequestLogQueue, RequestLogQueue>();
+builder.Services.AddSingleton<IRequestLogRepository, RequestLogRepository>();
+builder.Services.AddHostedService<RequestLogWriter>();
+builder.Services.AddHostedService<RefreshTokenPurgeWorker>();
+
 // Coverage areas: is the address a caller just gave one this business will travel to?
 // Geocoding is a singleton because the rate limiter and cache it holds have to be shared by the
 // whole process — Nominatim's usage policy is one request per second per application, not per
@@ -133,6 +162,15 @@ builder.Services.AddScoped<ILiveKitConnectionRepository, LiveKitConnectionReposi
 builder.Services.AddScoped<IPromptTemplateRepository, PromptTemplateRepository>();
 builder.Services.AddScoped<IBusinessLocationRepository, BusinessLocationRepository>();
 
+// Forgotten passwords: a temporary password by email, logged in PasswordResets. Emails go out from a
+// background worker so the request answers in the same time whether or not the address has an account.
+builder.Services.AddSingleton(builder.Configuration.GetSection("Smtp").Get<SmtpOptions>() ?? new SmtpOptions());
+builder.Services.AddSingleton<IEmailSender, SmtpEmailSender>();
+builder.Services.AddScoped<IPasswordResetRepository, PasswordResetRepository>();
+builder.Services.AddScoped<IPasswordResetService, PasswordResetService>();
+builder.Services.AddSingleton<PasswordResetMailQueue>();
+builder.Services.AddHostedService<PasswordResetMailWorker>();
+
 
 // Billing: tiers, Stripe, usage periods and the overage carried to the next invoice.
 // ---------- Browser notifications (Web Push) ----------
@@ -147,7 +185,9 @@ builder.Services.AddHostedService<AlertEscalationWorker>();
 
 // A typed client so the handler is pooled and rotated like every other outbound call. The VAPID
 // credential is attached here rather than per-send: it identifies the deployment, not the message.
+// The endpoint URL comes from a browser, so the connection itself refuses non-public addresses.
 builder.Services.AddHttpClient(nameof(PushServiceClient))
+    .ConfigurePrimaryHttpMessageHandler(PublicNetworkGuard.CreateHandler)
     .AddTypedClient((http, sp) =>
     {
         var options = sp.GetRequiredService<PushOptions>();
@@ -200,6 +240,19 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
             IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtSecret)),
             ClockSkew = TimeSpan.FromSeconds(30)
         };
+        // A valid signature and expiry are not enough: the token's session, user, role and
+        // organization are read back on every request, so signing out or a revocation takes effect
+        // at once (see SessionCheck). A database error is not caught here — it surfaces as a 500,
+        // so an outage never reads as "signed out" and throws everyone out of the app.
+        options.Events = new JwtBearerEvents
+        {
+            OnTokenValidated = async context =>
+            {
+                var auth = context.HttpContext.RequestServices.GetRequiredService<IAuthRepository>();
+                var refusal = await SessionCheck.RefusalAsync(context.Principal!, auth);
+                if (refusal is not null) context.Fail(refusal);
+            },
+        };
     });
 builder.Services.AddAuthorization();
 
@@ -215,6 +268,14 @@ builder.Services.AddCors(options =>
 builder.Services.AddRateLimiter(options =>
 {
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.OnRejected = (context, _) =>
+    {
+        context.HttpContext.RequestServices.GetRequiredService<ILoggerFactory>()
+            .CreateLogger("RateLimit")
+            .LogWarning("Rate limit hit on {Path} from {Ip}.", context.HttpContext.Request.Path,
+                context.HttpContext.Connection.RemoteIpAddress);
+        return ValueTask.CompletedTask;
+    };
     options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(ctx =>
     {
         // The agent's live-call tools and LiveKit's webhooks arrive from few IPs at high volume —
@@ -222,7 +283,10 @@ builder.Services.AddRateLimiter(options =>
         var path = ctx.Request.Path.Value ?? "";
         if (path.StartsWith("/api/v1/ai/tools", StringComparison.OrdinalIgnoreCase) ||
             path.StartsWith("/api/v1/webhooks", StringComparison.OrdinalIgnoreCase))
-            return RateLimitPartition.GetFixedWindowLimiter("voice-traffic",
+            // Per client IP: one shared bucket would let any anonymous caller use it up and cut
+            // off live calls and the Stripe and LiveKit webhooks for everybody.
+            return RateLimitPartition.GetFixedWindowLimiter(
+                $"voice:{ctx.Connection.RemoteIpAddress?.ToString() ?? "anonymous"}",
                 _ => new FixedWindowRateLimiterOptions { PermitLimit = 3000, Window = TimeSpan.FromMinutes(1) });
 
         return RateLimitPartition.GetFixedWindowLimiter(
@@ -250,12 +314,12 @@ var app = builder.Build();
 // ---------- Database bootstrap (creates AiDB + schema + demo seed) ----------
 try
 {
-    DbInitializer.Initialize(app.Configuration, app.Logger);
+    DbInitializer.Initialize(app.Configuration, app.Logger, app.Environment.IsDevelopment());
 }
 catch (Exception ex)
 {
     app.Logger.LogError(ex,
-        "Could not initialize AiDB. Ensure SQL Server is running and the connection string is correct. " +
+        "Could not initialize AiDB. Ensure PostgreSQL is running and the connection string is correct. " +
         "The API will start, but database calls will fail until the database is available.");
 }
 
@@ -354,7 +418,11 @@ catch (Exception ex)
 }
 
 // ---------- Pipeline ----------
+// First, so everything after it sees the real client address and scheme.
+if (ProxySetup.FromConfiguration(app.Configuration) is { } forwarded)
+    app.UseForwardedHeaders(forwarded);
 app.UseMiddleware<ExceptionMiddleware>();
+app.UseMiddleware<SecurityHeadersMiddleware>();
 
 // Swagger publishes a complete map of every endpoint and payload shape — useful to an attacker
 // probing production, so keep it to non-production environments.
@@ -367,6 +435,9 @@ else
 {
     app.UseHsts();
 }
+// Off by default: many hosts redirect to HTTPS themselves, and some terminate TLS in front of the app.
+if (app.Configuration.GetValue("Https:Redirect", false))
+    app.UseHttpsRedirection();
 
 app.UseResponseCompression();
 
@@ -383,6 +454,9 @@ if (servesSpa)
 
 app.UseCors("Frontend");
 
+// Before payload decryption, so a flood is turned away without spending work on its bodies.
+app.UseRateLimiter();
+
 // Payload encryption sits inside compression (so what goes on the wire is the compressed form
 // of the sealed body, and Content-Encoding still describes it) and inside CORS (so the browser
 // is allowed to read a session-expired response and retry the handshake). Everything after this
@@ -391,7 +465,10 @@ app.UseCors("Frontend");
 if (app.Configuration.GetValue("Encryption:Enabled", true))
     app.UseMiddleware<PayloadEncryptionMiddleware>();
 
-app.UseRateLimiter();
+// Inside payload encryption, so the log holds the decrypted request and the response before it is
+// sealed; outside authentication, so refused (401) requests are logged too.
+app.UseMiddleware<RequestLoggingMiddleware>();
+
 app.UseAuthentication();
 app.UseAuthorization();
 app.MapControllers();

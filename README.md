@@ -11,31 +11,57 @@ Built from the SRS in `Preview.md`; UI design follows the MediApp-style mockup
 
 ```
 ai-voice-agent/
-├─ backend/AiReceptionist.Api/         ASP.NET Core 8 Web API (Dapper + SQL Server + JWT) — the tenant API
-├─ backend/AiReceptionist.SuperAdmin/  ASP.NET Core 8 MVC platform console (Razor + cookie auth)
-├─ backend/Shared/                     Source files compiled into both server apps (billing schema, entities, cycle maths)
+├─ backend/AiReceptionist.Api/         ASP.NET Core 10 Web API (Dapper + PostgreSQL + JWT) — the tenant API
+├─ backend/AiReceptionist.SuperAdmin/  ASP.NET Core 10 MVC platform console (Razor + cookie auth)
+├─ backend/Shared/                     Source files compiled into both server apps (database schema, entities, cycle maths)
+├─ backend/AiReceptionist.DataTransfer/ One-off copy of an existing SQL Server database into PostgreSQL
 ├─ frontend/                           React + Vite (Router, Zustand, React Query, Tailwind v4, Framer Motion)
-└─ database/                           SQL scripts for the AiDB database (also run automatically at startup)
+└─ database/postgresql/                The schema, ER diagram and design notes (the apps apply the schema at startup)
 ```
 
-Both server applications share one database. The tenant API owns the tenant schema; the super
-admin console owns the platform tables (`database/03_platform.sql`).
+Both server applications share one database and one schema definition,
+[`backend/Shared/DatabaseSchema.cs`](backend/Shared/DatabaseSchema.cs), generated from
+`database/postgresql/01_schema.sql`. Each app applies it at startup — idempotently, and one at a time
+under a database lock — so the two can start in any order and never disagree about a table.
 
-The billing tables are the exception: both applications write them — the console owns tiers and
-manual payments, the API owns Stripe and the usage rollup — so their DDL and the types over it live
-in `backend/Shared/` and are compiled into both, rather than being duplicated in two initializers
-that could drift. Either app can create them, so the two can still start in any order.
+## Database — PostgreSQL
 
-## Database — AiDB
+The platform uses PostgreSQL 16 or later. The design (32 tables, ER diagram, decisions) is in
+[`database/postgresql/`](database/postgresql/).
 
-The platform uses a SQL Server database named **AiDB** (as requested, instead of LiveDb).
-
-- On startup the API **creates AiDB automatically** (plus schema + demo seed data) if it doesn't exist.
-- Manual alternative: run `database/01_create_database.sql` then `database/02_schema.sql`.
+- On startup the API **creates the database** (when the `Master` connection string is set), applies the
+  schema and seeds a demo business if it is empty.
 - Every tenant table carries `OrganizationId` (strict tenant isolation) and uses soft delete.
+- Passwords are stored only as BCrypt hashes; a check constraint rejects anything else.
+- Refresh tokens are kept 30 days past their expiry, then deleted by a daily sweep in the API.
+- The API prepares the statements it repeats (Npgsql's `Max Auto Prepare`, 50 per connection unless
+  the `AiDB` connection string sets it; `Max Auto Prepare=0` turns it off). A prepared `SELECT *`
+  breaks if its table changes underneath it, so change the schema of a live database only with the
+  apps stopped, as `deploy/vultr/release.sh` does.
 
-Connection string is in `backend/AiReceptionist.Api/appsettings.json`
-(defaults to `localhost\SQLEXPRESS` with Windows auth).
+Local setup: with PostgreSQL installed, run
+
+```powershell
+powershell -ExecutionPolicy Bypass -File database\postgresql\setup-local.ps1
+```
+
+It asks for the `postgres` password once, creates a `frontly` login with a random password, creates
+`FrontlyDB` owned by it with every table, and writes the connection string into both apps'
+`appsettings.Local.json`. Use `-DbHost`, `-Port` or `-AdminUser` for another server. To do it by hand
+instead, create a login that may create databases (`CREATE ROLE frontly LOGIN CREATEDB PASSWORD '...'`)
+and put the connection strings in each app's `appsettings.Local.json`:
+
+```json
+{
+  "ConnectionStrings": {
+    "AiDB": "Host=localhost;Port=5432;Database=frontly;Username=frontly;Password=...",
+    "Master": "Host=localhost;Port=5432;Database=postgres;Username=frontly;Password=..."
+  }
+}
+```
+
+The console needs only `AiDB`. To bring data over from the old SQL Server database, see
+[`backend/AiReceptionist.DataTransfer/README.md`](backend/AiReceptionist.DataTransfer/README.md).
 
 ## Cache — Redis (optional)
 
@@ -102,6 +128,10 @@ It prints each account's email and password when it creates them. The businesses
 or in Settings afterwards, before anyone real uses them.
 
 ## Hosted test copy (MonsterASP free plan)
+
+> **No longer usable as is.** The app now runs on PostgreSQL, and MonsterASP offers only MSSQL and
+> MySQL databases. Use the Vultr setup in `deploy/vultr/`, or a host with PostgreSQL. The steps
+> below are kept for reference.
 
 The free plan is one website and one SQL Server database, so the tenant API serves the built
 frontend from its own `wwwroot`. The super admin console and the landing page are not deployed.
@@ -171,7 +201,7 @@ connection, and the JWT is still what authorizes the caller.
 
 ## Super admin console
 
-A separate ASP.NET Core 8 MVC application (`backend/AiReceptionist.SuperAdmin`, port 5300). There is
+A separate ASP.NET Core 10 MVC application (`backend/AiReceptionist.SuperAdmin`, port 5300). There is
 no super admin *inside* an organization any more: the platform operator signs in here with a cookie
 session, and the tenant app exposes nothing to the `SuperAdmin` role.
 
@@ -215,9 +245,11 @@ session, and the tenant app exposes nothing to the `SuperAdmin` role.
   refused) while sign-in keeps working, so a customer who has been cut off can still log in, read why
   on their billing page, and settle up.
 
-**Disabling an organization** (`Organizations.IsActive = 0`) is enforced by the tenant API: sign-in
-and token refresh return 403, outstanding refresh tokens are burned, and the AI agent's live-call
-tools are refused — so a suspended tenant stops costing money within one access-token lifetime.
+**Disabling an organization** (`Organizations.IsActive = 0`) is enforced by the tenant API: access
+tokens already issued are refused from the next request (every request re-checks the token's
+session, user, role and organization), sign-in and token refresh return 403, outstanding refresh
+tokens are burned, and the AI agent's live-call tools are refused — so a suspended tenant loses
+access, and stops costing money, at once.
 
 Agent creation is *not* reimplemented in the console. It calls the API's platform endpoints
 (`/api/v1/platform/livekit/*`), authenticated with the shared `Platform:AdminKey` in an
@@ -350,7 +382,7 @@ and `Controllers/LiveKitWebhookController.cs`:
 - **Live-call tools** — during calls the agent invokes `POST /api/v1/ai/tools/{orgId}/...`:
   `lookup_info`, `identify_customer`, `check_availability`, `book_appointment`, `cancel_appointment`,
   `reschedule_appointment`, `check_appointment` — plus `end_call` and `transfer_call` (to the
-  configured transfer number). All data comes from AiDB, so the AI never invents appointments (SRS §19).
+  configured transfer number). All data comes from the database, so the AI never invents appointments (SRS §19).
 - **Call records** — as a call ends the agent posts `POST /api/v1/voice/agent/{orgId}/calls`: length,
   transcript, an AI summary and the recording address. `Services/CallRecorder.cs` stores the call log,
   matches returning customers by phone, and writes customer timeline events. Minutes are summed from

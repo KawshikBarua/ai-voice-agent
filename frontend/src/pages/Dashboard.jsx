@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { Link, useNavigate } from 'react-router-dom'
 import { api, unwrap } from '../api/client'
 import {
-  Card, CardTitle, PillButton, Chip, Avatar, EmptyState, Segmented, Delta, statusTone,
+  Card, CardTitle, PillButton, Chip, Avatar, EmptyState, Segmented, Delta, Glyph, StatTile, statusTone,
 } from '../components/ui'
 import { StackedColumns, AreaTrend, GaugeMeter, BarMeter, Sparkline, HourHeat, Legend } from '../components/charts'
 import {
@@ -86,38 +86,6 @@ function monthsElapsed(points, field = 'value') {
 }
 
 const hourLabel = (h) => (h === 0 ? '12 AM' : h < 12 ? `${h} AM` : h === 12 ? '12 PM' : `${h - 12} PM`)
-
-// ---------------------------------------------------------------------------
-// Stat tiles
-// ---------------------------------------------------------------------------
-
-function StatTile({ label, value, unit, footnote, delta, featured, to, children }) {
-  const body = (
-    <div className={`flex h-full flex-col rounded-card p-4 shadow-sm transition sm:p-5 ${
-      featured ? 'bg-ink text-on-ink' : 'bg-card hover:shadow-md'
-    }`}>
-      <div className="flex items-start justify-between gap-2">
-        <p className={`text-xs font-medium ${featured ? 'opacity-70' : 'text-muted'}`}>{label}</p>
-        {to && (
-          <span aria-hidden="true" className={`grid h-6 w-6 shrink-0 place-items-center rounded-full text-xs ${
-            featured ? 'bg-on-ink/15' : 'bg-panel text-ink-soft'
-          }`}>↗</span>
-        )}
-      </div>
-      <p className="mt-2 flex flex-wrap items-baseline gap-x-1.5">
-        <span className="text-2xl font-bold leading-none sm:text-3xl">{value}</span>
-        {unit && <span className={`text-sm font-medium ${featured ? 'opacity-70' : 'text-muted'}`}>{unit}</span>}
-      </p>
-      <div className="mt-3 flex-1">{children}</div>
-      <div className="mt-3 min-h-[18px]">
-        {delta !== undefined ? delta : (
-          <p className={`text-xs ${featured ? 'opacity-70' : 'text-muted'}`}>{footnote}</p>
-        )}
-      </div>
-    </div>
-  )
-  return to ? <Link to={to} className="block h-full">{body}</Link> : body
-}
 
 /** The four numbers under the call chart — the quality behind the volume. */
 function MiniStat({ label, value, hint }) {
@@ -244,7 +212,7 @@ export default function Dashboard() {
   const answerRate = s.totalCalls > 0 ? ((s.totalCalls - s.missedCalls) / s.totalCalls) * 100 : 0
 
   const todayAppts = appts?.items ?? []
-  const fmtTime = (iso) => formatInZone(iso, timeZone, { hour: '2-digit', minute: '2-digit' })
+  const fmtTime = (iso) => formatInZone(iso, timeZone, { hour: 'numeric', minute: '2-digit' })
 
   const submitSearch = (e) => {
     e.preventDefault()
@@ -318,7 +286,9 @@ export default function Dashboard() {
       )}
 
       {/* ---------------- KPI row ---------------- */}
-      <div className="@2xl:grid-cols-2 @4xl:grid-cols-4 mb-4 grid grid-cols-1 gap-3.5 sm:mb-5 sm:gap-4">
+      {/* Two-up from the narrowest phone: four full-width tiles put a whole screen of scrolling
+          between the header and the first chart. Each tile's figure and unit wrap inside it. */}
+      <div className="@4xl:grid-cols-4 mb-4 grid grid-cols-2 gap-3 sm:mb-5 sm:gap-4">
         <StatTile
           featured
           label="Calls today"
@@ -463,8 +433,9 @@ export default function Dashboard() {
               <GaugeMeter used={usedPeriod} allowance={included}
                 caption={`${fmtMinutes(usedPeriod)} of ${included.toLocaleString()} used`} />
               {overBy > 0 && (
-                <p className="mt-2 rounded-2xl bg-danger-soft px-3.5 py-2.5 text-xs font-medium text-danger">
-                  ⚠ {fmtMinutes(overBy)} over the allowance this period.
+                <p className="mt-2 flex items-center gap-2 rounded-2xl bg-danger-soft px-3.5 py-2.5 text-xs font-medium text-danger">
+                  <Glyph name="warning" />
+                  {fmtMinutes(overBy)} over the allowance this period.
                 </p>
               )}
             </>
@@ -615,7 +586,12 @@ export default function Dashboard() {
                   <p className="truncate text-base font-bold">{a.serviceName ?? 'Appointment'}</p>
                   <p className="text-xs font-medium text-ink-soft">{fmtTime(a.startAt)} – {fmtTime(a.endAt)}</p>
                   <p className="truncate text-xs text-muted">{a.customerName} · {a.customerPhone}</p>
-                  {a.serviceAddress && <p className="truncate text-xs text-muted">📍 {a.serviceAddress}</p>}
+                  {a.serviceAddress && (
+                    <p className="flex items-center gap-1 text-xs text-muted">
+                      <Glyph name="pin" className="h-3 w-3" />
+                      <span className="truncate">{a.serviceAddress}</span>
+                    </p>
+                  )}
                 </div>
                 <Chip tone={statusTone(a.status)}>{a.status}</Chip>
               </Link>
@@ -643,7 +619,7 @@ export default function Dashboard() {
             <CardTitle title="AI agent" subtitle="What the receptionist is working from" />
             <div className="space-y-3">
               <Link to="/settings" className="flex items-center gap-3 rounded-2xl bg-lavender p-3.5 transition hover:brightness-95">
-                <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-ink text-sm text-on-ink">☎</span>
+                <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-ink text-on-ink"><Glyph name="phone" className="h-4 w-4" /></span>
                 <div className="min-w-0">
                   <p className="text-base font-bold">AI receptionist</p>
                   <p className="truncate text-xs text-ink-soft">
@@ -654,14 +630,14 @@ export default function Dashboard() {
                 </div>
               </Link>
               <Link to="/knowledge-base" className="flex items-center gap-3 rounded-2xl bg-mint p-3.5 transition hover:brightness-95">
-                <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-ink text-sm text-on-ink">📚</span>
+                <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-ink text-on-ink"><Glyph name="book" className="h-4 w-4" /></span>
                 <div>
                   <p className="text-base font-bold">Knowledge base</p>
                   <p className="text-xs text-ink-soft">{kb?.length ?? 0} entries feeding the AI</p>
                 </div>
               </Link>
               <Link to="/customers" className="flex items-center gap-3 rounded-2xl bg-cream p-3.5 transition hover:brightness-95">
-                <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-ink text-sm text-on-ink">★</span>
+                <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-ink text-on-ink"><Glyph name="repeat" className="h-4 w-4" /></span>
                 <div>
                   <p className="text-base font-bold">Returning customers</p>
                   <p className="text-xs text-ink-soft">{s.returningCustomers ?? 0} have called more than once</p>

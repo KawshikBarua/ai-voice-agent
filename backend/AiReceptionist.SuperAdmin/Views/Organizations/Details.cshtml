@@ -129,7 +129,7 @@
                 </form>
                 <form class="inline" method="post" asp-controller="LiveKit" asp-action="Disconnect"
                       asp-route-orgId="@org.Id" asp-route-returnTo="details"
-                      onsubmit="return confirm('Disconnect @org.Name? Its AI agent will stop answering calls.');">
+                      data-confirm="Disconnect @org.Name? Its AI agent will stop answering calls." onsubmit="return confirm(this.dataset.confirm);">
                     @Html.AntiForgeryToken()
                     <button class="btn danger" type="submit">Disconnect</button>
                 </form>
@@ -255,7 +255,7 @@
         @if (org.IsOnTrial)
         {
             <form method="post" asp-action="SetTrial" asp-route-id="@org.Id" style="margin-top:10px;"
-                  onsubmit="return confirm('End @org.Name&#39;s trial now? Their agent stops taking calls unless they are on a paid plan.');">
+                  data-confirm="End @org.Name&#39;s trial now? Their agent stops taking calls unless they are on a paid plan." onsubmit="return confirm(this.dataset.confirm);">
                 @Html.AntiForgeryToken()
                 <input type="hidden" name="days" value="0" />
                 <button class="btn danger" type="submit">End the trial now</button>
@@ -475,7 +475,7 @@
                     @if (!sub.IsStripeLinked)
                     {
                         <form method="post" asp-action="Subscribe" asp-route-id="@org.Id" style="display:inline;"
-                              onsubmit="return confirm('Subscribe @org.Name in Stripe? This charges the card already on file.');">
+                              data-confirm="Subscribe @org.Name in Stripe? This charges the card already on file." onsubmit="return confirm(this.dataset.confirm);">
                             @Html.AntiForgeryToken()
                             <button class="btn" type="submit">Subscribe in Stripe</button>
                         </form>
@@ -483,14 +483,14 @@
                     else
                     {
                         <form method="post" asp-action="CancelSubscription" asp-route-id="@org.Id" style="display:inline;"
-                              onsubmit="return confirm('Cancel @org.Name&#39;s Stripe subscription? Nothing further will be collected automatically.');">
+                              data-confirm="Cancel @org.Name&#39;s Stripe subscription? Nothing further will be collected automatically." onsubmit="return confirm(this.dataset.confirm);">
                             @Html.AntiForgeryToken()
                             <button class="btn danger" type="submit">Cancel Stripe subscription</button>
                         </form>
                     }
 
                     <form method="post" asp-action="SendInvoice" asp-route-id="@org.Id" style="display:inline;"
-                          onsubmit="return confirm('Email a Stripe invoice to @org.Name? It will include the plan charge and any carried-over minutes.');">
+                          data-confirm="Email a Stripe invoice to @org.Name? It will include the plan charge and any carried-over minutes." onsubmit="return confirm(this.dataset.confirm);">
                         @Html.AntiForgeryToken()
                         <input type="hidden" name="daysUntilDue" value="14" />
                         <input type="hidden" name="includePlanCharge" value="true" />
@@ -548,7 +548,7 @@
             else
             {
                 <form method="post" asp-action="RestrictAgent" asp-route-id="@org.Id"
-                      onsubmit="return confirm('Stop @org.Name&#39;s agent taking calls? Their staff can still sign in.');">
+                      data-confirm="Stop @org.Name&#39;s agent taking calls? Their staff can still sign in." onsubmit="return confirm(this.dataset.confirm);">
                     @Html.AntiForgeryToken()
                     <div class="field">
                         <label for="agentReason">Reason (shown to the customer)</label>
@@ -631,7 +631,7 @@
             @if (org.IsActive)
             {
                 <form method="post" asp-action="Disable" asp-route-id="@org.Id"
-                      onsubmit="return confirm('Disable @org.Name? Its users will be signed out of the tenant app and its AI agent will stop answering.');">
+                      data-confirm="Disable @org.Name? Its users will be signed out of the tenant app and its AI agent will stop answering." onsubmit="return confirm(this.dataset.confirm);">
                     @Html.AntiForgeryToken()
                     <div class="field">
                         <label for="reason">Reason</label>

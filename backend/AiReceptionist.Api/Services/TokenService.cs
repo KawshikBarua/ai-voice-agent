@@ -9,7 +9,10 @@ namespace AiReceptionist.Api.Services;
 
 public interface ITokenService
 {
-    string CreateAccessToken(User user);
+    /// <summary>A signed access token for <paramref name="user"/>, naming the sign-in session it
+    /// belongs to. The API refuses it as soon as that session ends (see SessionCheck), whatever its
+    /// expiry says.</summary>
+    string CreateAccessToken(User user, Guid sessionId);
     string CreateRefreshToken();
     int AccessTokenMinutes { get; }
     int RefreshTokenDays { get; }
@@ -17,13 +20,17 @@ public interface ITokenService
 
 public class TokenService : ITokenService
 {
+    /// <summary>The access token's sign-in session (RefreshToken.SessionId). A name of its own rather
+    /// than the registered "sid", which the JWT handler would remap to another claim type on the way in.</summary>
+    public const string SessionClaim = "session";
+
     private readonly IConfiguration _config;
     public TokenService(IConfiguration config) => _config = config;
 
     public int AccessTokenMinutes => _config.GetValue("Jwt:AccessTokenMinutes", 15);
     public int RefreshTokenDays => _config.GetValue("Jwt:RefreshTokenDays", 7);
 
-    public string CreateAccessToken(User user)
+    public string CreateAccessToken(User user, Guid sessionId)
     {
         var secret = Environment.GetEnvironmentVariable("JWT__SECRET") ?? _config["Jwt:Secret"]!;
         var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(secret));
@@ -36,6 +43,7 @@ public class TokenService : ITokenService
             new Claim("name", user.FullName),
             new Claim("orgId", user.OrganizationId.ToString()),
             new Claim(ClaimTypes.Role, user.Role),
+            new Claim(SessionClaim, sessionId.ToString()),
             new Claim(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString())
         };
 

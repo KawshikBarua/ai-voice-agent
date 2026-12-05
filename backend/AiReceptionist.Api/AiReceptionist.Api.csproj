@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk.Web">
 
   <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <RollForward>LatestMajor</RollForward>
@@ -11,9 +11,9 @@
     <PackageReference Include="BCrypt.Net-Next" Version="4.0.3" />
     <PackageReference Include="Dapper" Version="2.1.35" />
     <PackageReference Include="Lib.Net.Http.WebPush" Version="3.3.1" />
-    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="8.0.11" />
-    <PackageReference Include="Microsoft.Data.SqlClient" Version="5.2.2" />
-    <PackageReference Include="Microsoft.Extensions.Caching.StackExchangeRedis" Version="8.0.11" />
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.15" />
+    <PackageReference Include="Npgsql" Version="8.0.9" />
+    <PackageReference Include="Microsoft.Extensions.Caching.StackExchangeRedis" Version="10.0.15" />
     <PackageReference Include="Stripe.net" Version="52.3.0" />
     <PackageReference Include="Swashbuckle.AspNetCore" Version="6.9.0" />
   </ItemGroup>
@@ -31,6 +31,10 @@
     <Compile Include="..\Shared\BillingMath.cs" Link="Data\BillingMath.cs" />
     <Compile Include="..\Shared\BillingEntities.cs" Link="Data\BillingEntities.cs" />
     <Compile Include="..\Shared\AgentVoices.cs" Link="Data\AgentVoices.cs" />
+    <Compile Include="..\Shared\AgentLanguageModels.cs" Link="Data\AgentLanguageModels.cs" />
+    <Compile Include="..\Shared\DatabaseSchema.cs" Link="Data\DatabaseSchema.cs" />
+    <Compile Include="..\Shared\SchemaRunner.cs" Link="Data\SchemaRunner.cs" />
+    <Compile Include="..\Shared\NpgsqlSettings.cs" Link="Data\NpgsqlSettings.cs" />
   </ItemGroup>
 
   <!-- The developer's own secrets (live LiveKit keys and all) must never ride along in a publish.

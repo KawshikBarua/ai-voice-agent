@@ -67,6 +67,9 @@ public class LiveKitService : ILiveKitService
         _logger = logger;
     }
 
+    /// <summary>The agent every call is dispatched to. Must match AGENT_NAME on the agent worker.</summary>
+    private string AgentName => _config["LiveKit:AgentName"] ?? "frontly-receptionist";
+
     public async Task<bool> IsConfiguredAsync() => (await _connection.GetEffectiveAsync()).IsConfigured;
 
     public async Task<AgentSyncResult> SyncAgentAsync(int orgId, CancellationToken ct = default)
@@ -136,6 +139,12 @@ public class LiveKitService : ILiveKitService
     /// Sends a number to the dispatch rule: a number rented from LiveKit, or one on a carrier's SIP
     /// trunk. Returns what the operator needs to do when it did not work, else null.
     ///
+    /// Three things have to be true for the number to ring the agent, and each is checked rather than
+    /// assumed: the rule dispatches this agent (and only it), the number is on this rule, and it is on
+    /// no other. A number already on some rule used to count as routed, so one assigned by hand in
+    /// LiveKit's dashboard to a rule with no agent passed every sync while its calls went to an empty
+    /// room.
+    ///
     /// LiveKit's dashboard links a rented number by listing its id among the rule's trunk ids, so this
     /// does the same, and only believes the number's own record afterwards: LiveKit's UpdatePhoneNumber
     /// refused the documented field outright and answered 200 to the plural one without changing
@@ -146,15 +155,24 @@ public class LiveKitService : ILiveKitService
         await RuleGate.WaitAsync(ct);
         try
         {
+            var ours = await FindRuleAsync(connection, ct);
+            if (ours is not null) ours = await EnsureAgentDispatchAsync(connection, ours, ct);
+
             var rented = await GetRentedNumberAsync(connection, number, ct);
             if (rented is not null)
             {
-                if (HasRule(rented)) return null;
+                var numberId = Str(rented, "id")!;
+                var onRules = RuleIdsOf(rented);
+                if (ours is not null && onRules.Count == 1 && onRules.Contains(RuleId(ours)))
+                    return null;
 
-                await EnsureRuleServesAsync(connection, rented["id"]!.GetValue<string>(), ct);
+                // LiveKit refuses a second rule for the same number as a conflict, and a call cannot be
+                // sent to both anyway, so the number comes off any other rule first.
+                await DetachFromOtherRulesAsync(connection, numberId, keepRuleId: ours is null ? null : RuleId(ours), ct);
+                var rule = await EnsureRuleServesAsync(connection, numberId, ct);
 
                 var saved = await GetRentedNumberAsync(connection, number, ct);
-                return saved is not null && HasRule(saved)
+                return saved is not null && RuleIdsOf(saved).Contains(RuleId(rule))
                     ? null
                     : $"{number} is not routed to the agent. In LiveKit Cloud → Telephony → Phone Numbers, open " +
                       $"the number's menu → Assign dispatch rule → {RuleName}.";
@@ -174,9 +192,38 @@ public class LiveKitService : ILiveKitService
         }
     }
 
-    private static bool HasRule(JsonNode number) =>
-        number["sip_dispatch_rule_ids"]?.AsArray().Count > 0 ||
-        !string.IsNullOrEmpty(number["sip_dispatch_rule_id"]?.GetValue<string>());
+    /// <summary>The dispatch rules a rented number's record says it is on.</summary>
+    private static HashSet<string> RuleIdsOf(JsonNode number)
+    {
+        var ids = Arr(number, "sip_dispatch_rule_ids").Select(n => n?.GetValue<string>()).OfType<string>().ToHashSet();
+        if (Str(number, "sip_dispatch_rule_id") is { Length: > 0 } single) ids.Add(single);
+        return ids;
+    }
+
+    private static string RuleId(JsonNode rule) => Str(rule, "sip_dispatch_rule_id")!;
+
+    private static IEnumerable<string> TrunkIdsOf(JsonNode rule) =>
+        Arr(rule, "trunk_ids").Select(n => n?.GetValue<string>()).OfType<string>();
+
+    /// <summary>
+    /// A field of a LiveKit reply. Its JSON names fields as the protobuf does (trunk_ids); the
+    /// camel-case form (trunkIds) is accepted too, so a change in how LiveKit writes its replies
+    /// cannot quietly make every rule look empty.
+    /// </summary>
+    private static JsonNode? Field(JsonNode? node, string snakeName)
+    {
+        if (node is not JsonObject obj) return null;
+        if (obj.TryGetPropertyValue(snakeName, out var value) && value is not null) return value;
+        var parts = snakeName.Split('_');
+        var camel = parts[0] + string.Concat(parts.Skip(1).Select(p => p.Length == 0 ? p : char.ToUpperInvariant(p[0]) + p[1..]));
+        return obj.TryGetPropertyValue(camel, out var camelValue) ? camelValue : null;
+    }
+
+    private static string? Str(JsonNode? node, string snakeName) =>
+        Field(node, snakeName) is JsonValue v && v.TryGetValue<string>(out var text) ? text : null;
+
+    private static JsonArray Arr(JsonNode? node, string snakeName) =>
+        Field(node, snakeName) as JsonArray ?? [];
 
     /// <summary>The number's record if this project rents it, else null.</summary>
     private async Task<JsonNode?> GetRentedNumberAsync(LiveKitConnection connection, string number, CancellationToken ct)
@@ -187,53 +234,128 @@ public class LiveKitService : ILiveKitService
         if (status is HttpStatusCode.NotFound or HttpStatusCode.BadRequest) return null;
         if (status != HttpStatusCode.OK)
             throw new InvalidOperationException($"LiveKit could not look up {number} ({(int)status}): {raw}");
-        return body?["phone_number"];
+        return Field(body, "phone_number");
     }
 
     private async Task<string?> FindTrunkWithNumberAsync(LiveKitConnection connection, string number, CancellationToken ct)
     {
         var body = await RequireOkAsync(connection, SipService, "ListSIPInboundTrunk", new { }, ct);
-        foreach (var trunk in body?["items"]?.AsArray() ?? [])
+        foreach (var trunk in Arr(body, "items"))
         {
-            if (trunk?["numbers"]?.AsArray().Any(n => n?.GetValue<string>() == number) == true)
-                return trunk["sip_trunk_id"]?.GetValue<string>();
+            if (Arr(trunk, "numbers").Any(n => n?.GetValue<string>() == number))
+                return Str(trunk, "sip_trunk_id");
         }
         return null;
     }
 
-    /// <summary>Puts a number's or trunk's id on the dispatch rule, creating the rule if this project
-    /// has none yet. Added on the server rather than written back whole, so nothing else on the rule
-    /// can be overwritten by this.</summary>
-    private async Task EnsureRuleServesAsync(LiveKitConnection connection, string id, CancellationToken ct)
+    /// <summary>This platform's dispatch rule, found by name; null before the first number is routed.</summary>
+    private async Task<JsonNode?> FindRuleAsync(LiveKitConnection connection, CancellationToken ct)
     {
         var rules = await RequireOkAsync(connection, SipService, "ListSIPDispatchRule", new { }, ct);
-        var rule = rules?["items"]?.AsArray().FirstOrDefault(r => r?["name"]?.GetValue<string>() == RuleName);
+        return Arr(rules, "items").FirstOrDefault(r => Str(r, "name") == RuleName);
+    }
+
+    /// <summary>
+    /// Makes the rule dispatch exactly this platform's agent. A rule with no agent puts every call in a
+    /// room nobody joins; a wrong name waits for a worker that never registers; a second agent puts two
+    /// voices on one call. LiveKit's partial update cannot change the room configuration, so the rule is
+    /// written back whole — as read a moment ago, under <see cref="RuleGate"/>, so nothing on it is lost.
+    /// </summary>
+    private async Task<JsonNode> EnsureAgentDispatchAsync(LiveKitConnection connection, JsonNode rule, CancellationToken ct)
+    {
+        var agents = Arr(Field(rule, "room_config"), "agents");
+        if (agents.Count == 1 && Str(agents[0], "agent_name") == AgentName) return rule;
+
+        var replacement = rule.DeepClone().AsObject();
+        if (Field(replacement, "room_config") is not JsonObject roomConfig)
+        {
+            roomConfig = new JsonObject();
+            replacement.Remove("roomConfig");
+            replacement["room_config"] = roomConfig;
+        }
+        roomConfig.Remove("agents");
+        roomConfig["agents"] = new JsonArray(new JsonObject { ["agent_name"] = AgentName });
+
+        var updated = await RequireOkAsync(connection, SipService, "UpdateSIPDispatchRule", new
+        {
+            sip_dispatch_rule_id = RuleId(rule),
+            replace = replacement,
+        }, ct);
+        _logger.LogWarning("LiveKit dispatch rule {Rule} dispatched {Agents}; it now dispatches {Agent}.",
+            RuleName, agents.Count == 0 ? "no agent" : string.Join(", ", agents.Select(a => Str(a, "agent_name"))), AgentName);
+        return updated ?? replacement;
+    }
+
+    /// <summary>
+    /// Takes a number off every dispatch rule but ours. A rule that served only this number would be
+    /// left serving every number once emptied — no trunk ids means all of them — so it is deleted
+    /// instead: it could only ever have routed this one number, and routed it wrongly.
+    /// </summary>
+    private async Task DetachFromOtherRulesAsync(LiveKitConnection connection, string numberId, string? keepRuleId,
+        CancellationToken ct)
+    {
+        var rules = await RequireOkAsync(connection, SipService, "ListSIPDispatchRule", new { }, ct);
+        foreach (var other in Arr(rules, "items"))
+        {
+            if (other is null) continue;
+            var otherId = RuleId(other);
+            if (otherId == keepRuleId || !TrunkIdsOf(other).Contains(numberId)) continue;
+
+            if (TrunkIdsOf(other).Count() > 1)
+            {
+                await RequireOkAsync(connection, SipService, "UpdateSIPDispatchRule", new
+                {
+                    sip_dispatch_rule_id = otherId,
+                    update = new { trunk_ids = new { remove = new[] { numberId } } },
+                }, ct);
+                _logger.LogWarning("Took {Id} off LiveKit dispatch rule {Other} ({Name}) so it routes to {Rule}.",
+                    numberId, otherId, Str(other, "name"), RuleName);
+            }
+            else
+            {
+                await RequireOkAsync(connection, SipService, "DeleteSIPDispatchRule",
+                    new { sip_dispatch_rule_id = otherId }, ct);
+                _logger.LogWarning("Deleted LiveKit dispatch rule {Other} ({Name}): it served only {Id}, which now " +
+                    "routes to {Rule}.", otherId, Str(other, "name"), numberId, RuleName);
+            }
+        }
+    }
+
+    /// <summary>Puts a number's or trunk's id on the dispatch rule, creating the rule if this project
+    /// has none yet, and returns the rule. Added on the server rather than written back whole, so
+    /// nothing else on the rule can be overwritten by this.</summary>
+    private async Task<JsonNode> EnsureRuleServesAsync(LiveKitConnection connection, string id, CancellationToken ct)
+    {
+        var rule = await FindRuleAsync(connection, ct);
 
         if (rule is null)
         {
-            var agentName = _config["LiveKit:AgentName"] ?? "frontly-receptionist";
-            await RequireOkAsync(connection, SipService, "CreateSIPDispatchRule", new
+            // Created with the id already on it: a rule with no trunk ids would take every number on
+            // the project, including ones meant for something else.
+            var created = await RequireOkAsync(connection, SipService, "CreateSIPDispatchRule", new
             {
                 dispatch_rule = new
                 {
                     name = RuleName,
                     rule = new { dispatch_rule_individual = new { room_prefix = "call-" } },
                     trunk_ids = new[] { id },
-                    room_config = new { agents = new[] { new { agent_name = agentName } } },
+                    room_config = new { agents = new[] { new { agent_name = AgentName } } },
                 },
             }, ct);
             _logger.LogInformation("Created LiveKit dispatch rule {Rule} for {Id}.", RuleName, id);
-            return;
+            return created!;
         }
 
-        if (rule["trunk_ids"]?.AsArray().Any(t => t?.GetValue<string>() == id) == true) return;
+        rule = await EnsureAgentDispatchAsync(connection, rule, ct);
+        if (TrunkIdsOf(rule).Contains(id)) return rule;
 
-        await RequireOkAsync(connection, SipService, "UpdateSIPDispatchRule", new
+        var updated = await RequireOkAsync(connection, SipService, "UpdateSIPDispatchRule", new
         {
-            sip_dispatch_rule_id = rule["sip_dispatch_rule_id"]!.GetValue<string>(),
+            sip_dispatch_rule_id = RuleId(rule),
             update = new { trunk_ids = new { add = new[] { id } } },
         }, ct);
         _logger.LogInformation("Added {Id} to LiveKit dispatch rule {Rule}.", id, RuleName);
+        return updated ?? rule;
     }
 
     private async Task<JsonNode?> RequireOkAsync(LiveKitConnection connection, string service, string method,

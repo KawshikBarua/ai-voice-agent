@@ -1,17 +1,27 @@
-import { Children, useEffect, useState } from 'react'
+import { Children, useEffect, useRef, useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { motion } from 'framer-motion'
+import { motion, useReducedMotion } from 'framer-motion'
 import { useNavigate } from 'react-router-dom'
 import { api, signOut, unwrap } from '../api/client'
 import { useAuthStore } from '../store/auth'
 import { useThemeStore } from '../store/theme'
-import { Avatar, Chip, PillButton } from '../components/ui'
+import { Avatar, Chip, DangerButton, PillButton } from '../components/ui'
 import { icons } from '../components/AppLayout'
 import {
   currentSubscription, disablePush, enablePush, iosNeedsInstall, permission, pushSupported,
 } from '../lib/push'
+import { invalidHourRows, parseBusinessHours, serializeBusinessHours } from '../lib/businessHours'
 
 /* ------------------------------------------------------------------ primitives */
+
+/**
+ * How a settings section uses the width it is given. One column until the section itself is
+ * 48rem wide; from there, cards that belong together sit side by side, and the ones whose content
+ * runs wide (lists, the coverage editor, the team) take the whole row. Measured on the section,
+ * not the window, because the app sidebar and the section rail both take their share first.
+ */
+const PANEL_GRID = 'grid items-start gap-4 @3xl/panel:grid-cols-2'
+const FULL_ROW = '@3xl/panel:col-span-2'
 
 // min-w-0 is load-bearing, not tidiness: inputs (dates and times especially) have an intrinsic
 // width, and as grid/flex children their default min-width:auto lets that intrinsic width push
@@ -39,7 +49,7 @@ const fieldLabel =
  */
 function Field({ label, children, full = false, hint }) {
   return (
-    <div className={`min-w-0 ${full ? 'sm:col-span-2' : ''}`}>
+    <div className={`min-w-0 ${full ? 'col-span-full' : ''}`}>
       <label className={fieldLabel}>{label}</label>
       {children}
       {hint && <p className="mt-1.5 text-xs leading-relaxed text-muted">{hint}</p>}
@@ -139,7 +149,9 @@ function SettingsCard({ title, subtitle, action, children, className = '', bodyC
           {action}
         </header>
       )}
-      <div className={`px-5 py-5 sm:px-6 ${bodyClassName}`}>{children}</div>
+      {/* A size container: what is inside lays itself out by the card's width, not the window's,
+          so a card reads the same whether it has the whole row or shares it with another. */}
+      <div className={`@container px-5 py-5 sm:px-6 ${bodyClassName}`}>{children}</div>
     </motion.section>
   )
 }
@@ -165,16 +177,18 @@ function EditButton({ onClick, label = 'Edit' }) {
  * a stray keystroke on a page full of inputs from silently changing the business the AI
  * quotes prices from.
  */
-function EditableCard({ title, subtitle, editing, onEdit, onCancel, onSave, saving, error, children, footer }) {
+function EditableCard({ title, subtitle, editing, onEdit, onCancel, onSave, saving, error, children, footer, className = '' }) {
   return (
     <SettingsCard
+      className={className}
       title={title}
       subtitle={subtitle}
       action={onEdit && !editing ? <EditButton onClick={onEdit} /> : null}
     >
       {/* gap-x is wider than gap-y on purpose: two columns of fields need a visible channel
-          between them, while rows of a form want to read as one block. */}
-      <div className="grid gap-x-8 gap-y-5 sm:grid-cols-2">{children}</div>
+          between them, while rows of a form want to read as one block. Two columns once the card
+          itself is 32rem wide, so a card sharing its row keeps one comfortable column. */}
+      <div className="grid gap-x-8 gap-y-5 @lg:grid-cols-2">{children}</div>
 
       {error && (
         <p className="mt-5 rounded-2xl bg-danger-soft px-4 py-2.5 text-sm font-medium text-danger">
@@ -224,81 +238,6 @@ const errorText = (mutation, fallback) =>
     : null
 
 /* ------------------------------------------------------------- business hours */
-
-/** Sunday-first, matching BusinessHours.DayKeys on the server. */
-const DAY_KEYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat']
-
-/** Monday-first, the order a business states its hours in. */
-const WEEK = [
-  { key: 'mon', label: 'Monday' },
-  { key: 'tue', label: 'Tuesday' },
-  { key: 'wed', label: 'Wednesday' },
-  { key: 'thu', label: 'Thursday' },
-  { key: 'fri', label: 'Friday' },
-  { key: 'sat', label: 'Saturday' },
-  { key: 'sun', label: 'Sunday' },
-]
-
-const DEFAULT_START = '09:00'
-const DEFAULT_END = '17:00'
-
-/** Matches a stored key — a single day ('mon') or a range ('mon-fri', or wrapped 'fri-mon'). */
-function keyCoversDay(storedKey, dayKey) {
-  const key = storedKey.trim().toLowerCase()
-  if (key === dayKey) return true
-  const ends = key.split('-')
-  if (ends.length !== 2) return false
-  const a = DAY_KEYS.indexOf(ends[0].trim())
-  const b = DAY_KEYS.indexOf(ends[1].trim())
-  const d = DAY_KEYS.indexOf(dayKey)
-  if (a < 0 || b < 0 || d < 0) return false
-  return a <= b ? d >= a && d <= b : d >= a || d <= b
-}
-
-const isClockTime = (value) => /^\d{2}:\d{2}$/.test(value)
-
-/**
- * Reads BusinessHoursJson exactly the way BusinessHours.For does on the server
- * (backend/AiReceptionist.Api/Common/TenantTime.cs): no config at all means 09:00–17:00 every
- * day, but a config that omits a day means that day is closed. Diverging here would show the
- * owner one schedule while the AI booked callers into another.
- */
-function parseBusinessHours(json) {
-  let config = null
-  if (json) {
-    try {
-      const parsed = JSON.parse(json)
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) config = parsed
-    } catch {
-      config = null // unreadable config falls back to the same default the server uses
-    }
-  }
-
-  return WEEK.map((day) => {
-    const base = { ...day, start: DEFAULT_START, end: DEFAULT_END }
-    if (!config) return { ...base, open: true }
-
-    const entry = Object.entries(config).find(([key]) => keyCoversDay(key, day.key))
-    if (!entry) return { ...base, open: false }
-
-    const value = String(entry[1] ?? '').trim()
-    if (!value || value.toLowerCase() === 'closed') return { ...base, open: false }
-
-    const [start, end] = value.split('-').map((part) => part?.trim() ?? '')
-    return isClockTime(start) && isClockTime(end) && end > start
-      ? { ...base, open: true, start, end }
-      : { ...base, open: true }
-  })
-}
-
-/** Always writes all seven single-day keys, so a round-trip through the editor is stable. */
-const serializeBusinessHours = (rows) =>
-  JSON.stringify(Object.fromEntries(
-    rows.map((row) => [row.key, row.open ? `${row.start}-${row.end}` : 'closed']),
-  ))
-
-const invalidHourRows = (rows) =>
-  rows.filter((row) => row.open && !(isClockTime(row.start) && isClockTime(row.end) && row.end > row.start))
 
 /**
  * One day's hours.
@@ -456,13 +395,7 @@ function HolidaysCard() {
               <span className="w-full text-sm font-semibold sm:w-[150px] sm:shrink-0">{formatClosureDate(h.date)}</span>
               <span className="min-w-0 flex-1 truncate text-sm text-ink-soft">{h.name}</span>
               {past && <Chip tone="cream">Past</Chip>}
-              <button
-                onClick={() => remove.mutate(h.id)}
-                disabled={remove.isPending}
-                className="rounded-pill px-3 py-1 text-xs font-semibold text-danger transition hover:bg-danger-soft disabled:opacity-50"
-              >
-                Remove
-              </button>
+              <DangerButton onConfirm={() => remove.mutate(h.id)} disabled={remove.isPending} />
             </div>
           )
         })}
@@ -667,13 +600,7 @@ function LocationRow({ location, onSave, onRemove, busy }) {
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <span className="min-w-0 flex-1 truncate text-sm font-semibold">{location.name}</span>
         <Chip tone="cream">{location.placeName}</Chip>
-        <button
-          onClick={() => onRemove(location.id)}
-          disabled={busy}
-          className="rounded-pill px-3 py-1 text-xs font-semibold text-danger transition hover:bg-danger-soft disabled:opacity-50"
-        >
-          Remove
-        </button>
+        <DangerButton onConfirm={() => onRemove(location.id)} disabled={busy} />
       </div>
 
       <div className="mt-3 max-w-sm">
@@ -954,12 +881,7 @@ function TimeOffEditor({ employee, entries, onAdd, onRemove, adding, error }) {
                 itself so the reason beside it is not squeezed down to nothing. */}
             <span className="w-full text-xs font-semibold sm:w-auto">{formatAway(t)}</span>
             <span className="min-w-0 flex-1 truncate text-xs text-muted">{t.reason ?? 'Away'}</span>
-            <button
-              onClick={() => onRemove(t.id)}
-              className="rounded-pill px-2.5 py-1 text-[11px] font-semibold text-danger transition hover:bg-danger-soft"
-            >
-              Remove
-            </button>
+            <DangerButton onConfirm={() => onRemove(t.id)} />
           </div>
         ))}
       </div>
@@ -1070,14 +992,14 @@ function TeamMember({ employee, timeOff, businessHoursJson, open, onToggle, save
               {save.isPending ? 'Saving…' : 'Save'}
             </PillButton>
             <PillButton variant="outline" onClick={onToggle}>Cancel</PillButton>
-            <PillButton
-              variant="light"
-              className="!text-danger"
+            <DangerButton
+              className="!px-4 !py-2 !text-sm sm:ml-auto"
               disabled={remove.isPending}
-              onClick={() => remove.mutate(employee.id)}
+              confirmLabel="Tap again to remove"
+              onConfirm={() => remove.mutate(employee.id)}
             >
-              {remove.isPending ? 'Removing…' : 'Remove'}
-            </PillButton>
+              {remove.isPending ? 'Removing…' : 'Remove from team'}
+            </DangerButton>
           </div>
 
           <div className="border-t border-line pt-4 sm:col-span-2">
@@ -1157,8 +1079,9 @@ function TeamPanel() {
   const field = 'min-w-0 rounded-2xl border border-line bg-card px-4 py-2.5 text-base outline-none focus:border-ink'
 
   return (
-    <div className="space-y-4">
+    <div className={PANEL_GRID}>
       <SettingsCard
+        className={FULL_ROW}
         title="Team"
         subtitle="Who takes appointments. The AI can book one caller with each person at the same time — two people means two callers can both have noon."
       >
@@ -1325,8 +1248,10 @@ function NotificationsPanel() {
   if (isPending || error) return <CardState title="Notifications" isPending={isPending} error={error} />
 
   return (
-    <div className="space-y-4">
+    <div className={PANEL_GRID}>
+      {/* Shares the row with the device list when there is one; on its own, it takes the row. */}
       <SettingsCard
+        className={devices?.length > 0 ? '' : FULL_ROW}
         title="Notifications"
         subtitle="Be told the moment your AI books someone in, even with this app closed. Emergencies and anything happening today keep notifying until somebody marks them as seen."
       >
@@ -1429,13 +1354,7 @@ function NotificationsPanel() {
                 </span>
                 {device.endpoint === endpoint && <Chip tone="mint">This device</Chip>}
                 {device.urgentOnly && <Chip tone="cream">Urgent only</Chip>}
-                <button
-                  onClick={() => remove.mutate(device.id)}
-                  disabled={remove.isPending}
-                  className="rounded-pill px-3 py-1 text-xs font-semibold text-danger transition hover:bg-danger-soft disabled:opacity-50"
-                >
-                  Remove
-                </button>
+                <DangerButton onConfirm={() => remove.mutate(device.id)} disabled={remove.isPending} />
               </div>
             ))}
           </div>
@@ -1457,7 +1376,7 @@ function ProfilePanel() {
   const name = user?.fullName ?? 'Unknown user'
 
   return (
-    <div className="space-y-4">
+    <div className={PANEL_GRID}>
       {/*
         The identity card. No heading of its own — a card whose entire content is a person's name
         does not need a title saying so, and the old "Profile" heading above a name at the same
@@ -1467,7 +1386,7 @@ function ProfilePanel() {
         an 80px avatar left the text about 190px on a small screen, which truncated a person's
         own name to "Vict…" — the one thing on this card that should always be readable.
       */}
-      <SettingsCard bodyClassName="!py-6">
+      <SettingsCard className={FULL_ROW} bodyClassName="!py-6">
         <div className="flex items-center gap-5">
           <Avatar name={name} size="xl" tone="lavender" />
           <div className="min-w-0 flex-1">
@@ -1487,6 +1406,7 @@ function ProfilePanel() {
       </SettingsCard>
 
       <EditableCard
+        className={FULL_ROW}
         title="Personal information"
         subtitle="Your sign-in identity. Ask an administrator to change these."
       >
@@ -1558,7 +1478,7 @@ function BusinessPanel() {
     : errorText(save, 'Could not save. Please retry.')
 
   return (
-    <div className="space-y-4">
+    <div className={PANEL_GRID}>
       <EditableCard
         title="Business information"
         subtitle="Shown to callers and used in the AI prompt"
@@ -1605,7 +1525,7 @@ function BusinessPanel() {
         {/* Hairlines between rows while reading — the week is a table, and a table wants rules,
             not seven separate slabs. The editor keeps its own spacing, because there each row
             is a group of controls rather than a line of text. */}
-        <div className={`sm:col-span-2 ${editingHours ? 'space-y-2' : 'divide-y divide-line'}`}>
+        <div className={`col-span-full ${editingHours ? 'space-y-2' : 'divide-y divide-line'}`}>
           {hours.map((row, i) => (
             <HoursRow
               key={row.key}
@@ -1621,27 +1541,28 @@ function BusinessPanel() {
         </div>
       </EditableCard>
 
-      <LocationsCard />
+      <div className={`min-w-0 ${FULL_ROW}`}><LocationsCard /></div>
 
-      <HolidaysCard />
+      <div className={`min-w-0 ${FULL_ROW}`}><HolidaysCard /></div>
     </div>
   )
 }
 
 // The platform's voices. Mirrors backend/Shared/AgentVoices.cs — change both together.
+// `former` lists the ids and names of earlier voices that now mean this one.
 const VOICES = [
-  { id: 'aura-athena', name: 'Athena', gender: 'female' },
-  { id: 'aura-thalia', name: 'Thalia', gender: 'female' },
-  { id: 'aura-andromeda', name: 'Andromeda', gender: 'female' },
-  { id: 'aura-odysseus', name: 'Odysseus', gender: 'male' },
+  { id: 'kore', name: 'Kore', gender: 'female', style: 'clear and professional', former: ['aura-athena', 'athena', 'grace'] },
+  { id: 'sulafat', name: 'Sulafat', gender: 'female', style: 'warm and friendly', former: ['aura-thalia', 'thalia', 'ashley', 'aura-andromeda', 'andromeda', 'chloe'] },
+  { id: 'charon', name: 'Charon', gender: 'male', style: 'calm and informative', former: ['aura-odysseus', 'odysseus', 'nico'] },
+  { id: 'achird', name: 'Achird', gender: 'male', style: 'friendly and approachable', former: ['aura-apollo', 'apollo'] },
 ]
 
-// Anything no longer on offer shows as the first voice rather than an empty box, which is what the
-// server settles on too (AgentVoices.Resolve).
+// An earlier voice shows as the one that replaced it, and anything else no longer on offer as the
+// first voice rather than an empty box, which is what the server settles on too (AgentVoices.Resolve).
 const resolveVoice = (voice) => {
   const text = (voice ?? '').trim().toLowerCase()
-  const match = VOICES.find(
-    (v) => text === v.id.toLowerCase() || text === v.name.toLowerCase() || text.endsWith(`-${v.name.toLowerCase()}`),
+  const match = VOICES.find((v) =>
+    [v.id, v.name.toLowerCase(), ...v.former].some((name) => text === name || text.endsWith(`-${name}`)),
   )
   return (match ?? VOICES[0]).id
 }
@@ -1678,7 +1599,7 @@ function AgentPanel() {
   const cancel = () => { setForm(agent); save.reset(); setEditing(false) }
 
   return (
-    <div className="space-y-4">
+    <div className={PANEL_GRID}>
       <SettingsCard
         title="AI phone agent"
         subtitle="Set up and maintained for you by the platform team"
@@ -1691,7 +1612,7 @@ function AgentPanel() {
         {/* Two facts, and both are numbers somebody may need to read out loud — so they are
             typeset as values on their own line rather than squeezed against their label with
             a truncation waiting to happen. */}
-        <dl className="grid gap-3 sm:grid-cols-2">
+        <dl className="grid gap-3 @md:grid-cols-2">
           {[
             { term: 'AI phone number', value: status?.phoneNumber ?? 'Not assigned' },
             { term: 'Transfer number', value: agent.transferNumber ?? 'Not set' },
@@ -1724,7 +1645,7 @@ function AgentPanel() {
         <Field label="Voice">
           <SelectInput locked={!editing} value={resolveVoice(form.voice)} onChange={set('voice')}>
             {VOICES.map((v) => (
-              <option key={v.id} value={v.id}>{v.name} — {v.gender}</option>
+              <option key={v.id} value={v.id}>{v.name} — {v.gender}, {v.style}</option>
             ))}
           </SelectInput>
         </Field>
@@ -1843,19 +1764,239 @@ const SectionIcon = ({ d }) => (
   </svg>
 )
 
-export default function Settings() {
-  const [active, setActive] = useState('profile')
-  const navigate = useNavigate()
+/** True from the `lg` breakpoint up, where the side rail replaces the swipeable tabs. */
+const DESKTOP_QUERY = '(min-width: 1024px)'
 
-  const current = SECTIONS.find((s) => s.id === active)
+function useIsDesktop() {
+  const [desktop, setDesktop] = useState(() => window.matchMedia?.(DESKTOP_QUERY).matches ?? true)
+  useEffect(() => {
+    const query = window.matchMedia?.(DESKTOP_QUERY)
+    if (!query) return undefined
+    const onChange = () => setDesktop(query.matches)
+    query.addEventListener('change', onChange)
+    return () => query.removeEventListener('change', onChange)
+  }, [])
+  return desktop
+}
+
+/**
+ * Where a swipe must not change the tab: anything that takes its own horizontal drag (a slider,
+ * a text field you are selecting in, a list that scrolls sideways). Walks up from the touched
+ * element to the swipe area.
+ */
+function ownsHorizontalGesture(target, boundary) {
+  for (let el = target; el && el !== boundary; el = el.parentElement) {
+    if (el.matches?.('input, textarea, select, [contenteditable="true"], [data-no-swipe]')) return true
+    const overflowX = getComputedStyle(el).overflowX
+    if ((overflowX === 'auto' || overflowX === 'scroll') && el.scrollWidth > el.clientWidth + 1) return true
+  }
+  return false
+}
+
+/**
+ * Swipe left / right on the panel to move between tabs.
+ *
+ * The panel follows the finger once the gesture is clearly sideways, so it feels like a pager
+ * rather than a hidden shortcut. A mostly-vertical gesture is left to the page scroll untouched,
+ * and `touch-action: pan-y` on the area keeps the browser from treating the sideways part as a
+ * scroll or a back-navigation. The drag is applied to the element directly rather than through
+ * state: re-rendering a whole settings panel on every touchmove would stutter.
+ */
+function useSwipeTabs({ enabled, canPrev, canNext, onPrev, onNext }) {
+  const areaRef = useRef(null)
+  const gesture = useRef(null)
+
+  const setOffset = (x, animate) => {
+    const el = areaRef.current
+    if (!el) return
+    el.style.transition = animate ? 'transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1)' : 'none'
+    el.style.transform = x ? `translate3d(${x}px, 0, 0)` : ''
+  }
+
+  const onTouchStart = (e) => {
+    if (!enabled || e.touches.length !== 1 || ownsHorizontalGesture(e.target, areaRef.current)) {
+      gesture.current = null
+      return
+    }
+    const t = e.touches[0]
+    gesture.current = { x: t.clientX, y: t.clientY, time: performance.now(), dx: 0, axis: null }
+  }
+
+  const onTouchMove = (e) => {
+    const g = gesture.current
+    if (!g) return
+    const t = e.touches[0]
+    const dx = t.clientX - g.x
+    const dy = t.clientY - g.y
+    if (!g.axis) {
+      if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return
+      g.axis = Math.abs(dx) > Math.abs(dy) * 1.2 ? 'x' : 'y'
+    }
+    if (g.axis !== 'x') return
+    g.dx = dx
+    // Resistance past the first and last tab, so the edge is felt rather than hit.
+    const blocked = (dx > 0 && !canPrev) || (dx < 0 && !canNext)
+    setOffset(blocked ? dx * 0.25 : dx, false)
+  }
+
+  const onTouchEnd = () => {
+    const g = gesture.current
+    gesture.current = null
+    if (!g || g.axis !== 'x') return
+    const width = areaRef.current?.offsetWidth || window.innerWidth
+    const velocity = Math.abs(g.dx) / Math.max(performance.now() - g.time, 1)
+    const committed = Math.abs(g.dx) > width * 0.22 || (Math.abs(g.dx) > 40 && velocity > 0.45)
+    if (committed && g.dx < 0 && canNext) {
+      setOffset(0, false)
+      onNext()
+    } else if (committed && g.dx > 0 && canPrev) {
+      setOffset(0, false)
+      onPrev()
+    } else {
+      setOffset(0, true)
+    }
+  }
+
+  return {
+    ref: areaRef,
+    handlers: enabled ? { onTouchStart, onTouchMove, onTouchEnd, onTouchCancel: onTouchEnd } : {},
+  }
+}
+
+/**
+ * The phone and tablet navigation: one row of tabs that scrolls sideways, sticky under the top
+ * of the page, with an underline that slides to the current one.
+ *
+ * Every tab is in the row, so nothing is reachable only by swiping — the row scrolls when six
+ * labels do not fit, the edges fade to show there is more, and the current tab is always scrolled
+ * into the middle. Swiping the panel is a faster way to the neighbours, not the only one.
+ */
+function SettingsTabs({ active, onSelect }) {
+  const listRef = useRef(null)
+  const reduce = useReducedMotion()
+
+  useEffect(() => {
+    const list = listRef.current
+    const tab = list?.querySelector(`[data-tab="${active}"]`)
+    if (!list || !tab) return
+    list.scrollTo({
+      left: tab.offsetLeft - (list.clientWidth - tab.offsetWidth) / 2,
+      behavior: reduce ? 'auto' : 'smooth',
+    })
+  }, [active, reduce])
+
+  // Arrow keys move along the row, as in any tab list; Home/End jump to either end.
+  const onKeyDown = (e) => {
+    const index = SECTIONS.findIndex((s) => s.id === active)
+    const next = {
+      ArrowRight: Math.min(index + 1, SECTIONS.length - 1),
+      ArrowLeft: Math.max(index - 1, 0),
+      Home: 0,
+      End: SECTIONS.length - 1,
+    }[e.key]
+    if (next === undefined) return
+    e.preventDefault()
+    onSelect(SECTIONS[next].id)
+    listRef.current?.querySelector(`[data-tab="${SECTIONS[next].id}"]`)?.focus()
+  }
 
   return (
-    // A reading column, like every other page in this app. Left full-bleed, a settings form on
-    // a wide monitor puts a 500px box around a first name and strands its label a screen away
-    // from the value — which is most of why this page looked amateur next to the rest.
-    <div className="mx-auto max-w-5xl">
-      <header className="mb-5 flex flex-wrap items-end justify-between gap-x-4 gap-y-3 sm:mb-7">
-        <div className="min-w-0">
+    // Sticks to the top of the app's scrolling column once the page title has scrolled away. The
+    // negative margins match that column's padding so the bar runs edge to edge and content
+    // scrolls cleanly underneath it.
+    // `top` is minus that padding too: sticky offsets are measured inside the scroll container's
+    // padding, so top-0 would leave a strip of content showing above the bar.
+    <div className="sticky -top-4 z-20 -mx-4 mb-4 border-b border-line bg-panel/95 pt-2 backdrop-blur sm:-top-5 sm:-mx-5 lg:hidden">
+      <div
+        ref={listRef}
+        role="tablist"
+        aria-label="Settings sections"
+        onKeyDown={onKeyDown}
+        className="flex overflow-x-auto px-2 [mask-image:linear-gradient(to_right,transparent,#000_16px,#000_calc(100%-16px),transparent)] [scrollbar-width:none] sm:px-3 [&::-webkit-scrollbar]:hidden"
+      >
+        {SECTIONS.map((section) => {
+          const selected = active === section.id
+          return (
+            <button
+              key={section.id}
+              type="button"
+              role="tab"
+              id={`settings-tab-${section.id}`}
+              data-tab={section.id}
+              aria-selected={selected}
+              aria-controls="settings-panel"
+              tabIndex={selected ? 0 : -1}
+              onClick={() => onSelect(section.id)}
+              className={`relative flex shrink-0 items-center gap-2 whitespace-nowrap px-3 pb-3 pt-1 text-sm font-semibold transition-colors ${
+                selected ? 'text-brand-strong' : 'text-muted hover:text-ink'
+              }`}
+            >
+              <SectionIcon d={section.icon} />
+              {section.label}
+              {selected && (
+                <motion.span
+                  layoutId="settings-tab-underline"
+                  transition={reduce ? { duration: 0 } : { type: 'spring', stiffness: 500, damping: 40 }}
+                  className="absolute inset-x-2 bottom-0 h-[2.5px] rounded-full bg-brand-strong"
+                />
+              )}
+            </button>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+
+export default function Settings() {
+  const [active, setActive] = useState('profile')
+  // +1 when moving to a tab to the right, -1 to the left: decides which side the panel slides in from.
+  const [direction, setDirection] = useState(0)
+  const navigate = useNavigate()
+  const desktop = useIsDesktop()
+  const reduce = useReducedMotion()
+  const tabsTopRef = useRef(null)
+
+  const index = SECTIONS.findIndex((s) => s.id === active)
+  const current = SECTIONS[index]
+
+  const select = (id) => {
+    const target = SECTIONS.findIndex((s) => s.id === id)
+    if (target === index) return
+    setDirection(target > index ? 1 : -1)
+    setActive(id)
+  }
+
+  // A new tab starts at its own top. Without this, switching from far down a long panel would
+  // land somewhere in the middle of the next one.
+  useEffect(() => {
+    if (desktop) return
+    const anchor = tabsTopRef.current
+    const scroller = anchor?.closest('main')
+    if (!anchor || !scroller) return
+    const overshoot = anchor.getBoundingClientRect().top - scroller.getBoundingClientRect().top
+    if (overshoot < 0) scroller.scrollBy({ top: overshoot })
+  }, [active, desktop])
+
+  const swipe = useSwipeTabs({
+    enabled: !desktop,
+    canPrev: index > 0,
+    canNext: index < SECTIONS.length - 1,
+    onPrev: () => select(SECTIONS[index - 1].id),
+    onNext: () => select(SECTIONS[index + 1].id),
+  })
+
+  const slide = !desktop && !reduce && direction !== 0
+
+  return (
+    // The whole column. On a wide monitor the section's cards pair up (PANEL_GRID) rather than
+    // stretching one form across the screen, so labels stay next to their values while the
+    // width is put to use instead of being left empty beside a narrow page.
+    <div className="w-full">
+      {/* One row at every width: the title block shrinks and the button keeps its place at the
+          right. Wrapped onto its own line on a phone it cost a row and sat adrift of the title. */}
+      <header className="mb-5 flex items-start justify-between gap-x-4 sm:mb-7 sm:items-end">
+        <div className="min-w-0 flex-1">
           <h1 className="font-display text-xl font-semibold tracking-[-0.01em] sm:text-2xl">Settings</h1>
           <p className="mt-1 text-sm text-ink-soft">
             Manage your account, your business and how your AI answers.
@@ -1879,58 +2020,74 @@ export default function Settings() {
         </PillButton>
       </header>
 
+      {!desktop && <SettingsTabs active={active} onSelect={select} />}
+
       <div className="grid gap-4 lg:grid-cols-[236px_minmax(0,1fr)] lg:gap-7">
         {/*
-          The rail. No card around it any more: a bordered panel next to the app's own bordered
-          sidebar read as two competing navigations, and the one that was not the app's looked
-          like a copy of it. Plain rows on the page, with the active row carrying the same raised
-          card and brand ink the sidebar uses for the current page — one vocabulary, used twice.
-
-          Every section stays visible at once. This was briefly a swipeable strip, which is the
-          wrong trade for navigation: it hides items behind a gesture with nothing on screen
-          saying they are there. Pills that wrap cost one line and hide nothing.
+          The desktop rail. No card around it: a bordered panel next to the app's own bordered
+          sidebar read as two competing navigations. Plain rows on the page, with the active row
+          carrying the same raised card and brand ink the sidebar uses for the current page.
+          Below lg this is replaced by the swipeable tab row (SettingsTabs).
         */}
-        <nav aria-label="Settings sections" className="h-max min-w-0 lg:sticky lg:top-0">
-          <ul className="flex flex-wrap gap-1.5 lg:flex-col lg:gap-1">
-            {SECTIONS.map((section) => {
-              const selected = active === section.id
-              return (
-                <li key={section.id} className="lg:w-full">
-                  <button
-                    onClick={() => setActive(section.id)}
-                    aria-current={selected ? 'page' : undefined}
-                    className={`flex items-center gap-2.5 whitespace-nowrap rounded-2xl px-3 py-2 text-sm font-semibold transition lg:w-full lg:items-start lg:px-3.5 lg:py-2.5 lg:text-left ${
-                      selected
-                        ? 'bg-card text-brand-strong shadow-sm lg:ring-1 lg:ring-line'
-                        : 'text-ink-soft hover:bg-card/70 hover:text-ink'
-                    }`}
-                  >
-                    <span className={`shrink-0 lg:mt-0.5 ${selected ? 'text-brand-strong' : 'text-muted'}`}>
-                      <SectionIcon d={section.icon} />
-                    </span>
-                    <span className="min-w-0 lg:flex-1">
-                      {section.label}
-                      {/* The description is desktop-only: on a phone these are pills in a row,
-                          and a second line inside each would wrap the row to four. */}
-                      <span
-                        className={`hidden whitespace-normal text-[0.72rem] font-medium leading-snug lg:mt-0.5 lg:block ${
-                          selected ? 'text-ink-soft' : 'text-muted'
-                        }`}
-                      >
-                        {section.hint}
+        {desktop && (
+          <nav aria-label="Settings sections" className="sticky top-0 h-max min-w-0">
+            <ul className="flex flex-col gap-1">
+              {SECTIONS.map((section) => {
+                const selected = active === section.id
+                return (
+                  <li key={section.id} className="w-full">
+                    <button
+                      onClick={() => select(section.id)}
+                      aria-current={selected ? 'page' : undefined}
+                      className={`flex w-full items-start gap-2.5 whitespace-nowrap rounded-2xl px-3.5 py-2.5 text-left text-sm font-semibold transition ${
+                        selected
+                          ? 'bg-card text-brand-strong shadow-sm ring-1 ring-line'
+                          : 'text-ink-soft hover:bg-card/70 hover:text-ink'
+                      }`}
+                    >
+                      <span className={`mt-0.5 shrink-0 ${selected ? 'text-brand-strong' : 'text-muted'}`}>
+                        <SectionIcon d={section.icon} />
                       </span>
-                    </span>
-                  </button>
-                </li>
-              )
-            })}
-          </ul>
-        </nav>
+                      <span className="min-w-0 flex-1">
+                        {section.label}
+                        <span
+                          className={`mt-0.5 block whitespace-normal text-[0.72rem] font-medium leading-snug ${
+                            selected ? 'text-ink-soft' : 'text-muted'
+                          }`}
+                        >
+                          {section.hint}
+                        </span>
+                      </span>
+                    </button>
+                  </li>
+                )
+              })}
+            </ul>
+          </nav>
+        )}
 
-        {/* Remounting on section change replays the card entrance animation, so switching
-            sections reads as a change of content rather than a silent swap. */}
-        <div key={active} className="min-w-0 space-y-4">
-          <current.Panel />
+        {/* The swipe area. `pan-y` hands vertical scrolling to the browser and sideways drags to
+            the tab swipe; pinch-zoom stays available. */}
+        <div
+          ref={(el) => { swipe.ref.current = el; tabsTopRef.current = el }}
+          {...swipe.handlers}
+          className={`min-w-0 ${desktop ? '' : 'touch-pan-y [touch-action:pan-y_pinch-zoom]'}`}
+        >
+          {/* Remounting on section change replays the card entrance animation, so switching
+              sections reads as a change of content rather than a silent swap. On a phone the new
+              panel also slides in from the side it was swiped from. */}
+          <motion.div
+            key={active}
+            id="settings-panel"
+            role={desktop ? undefined : 'tabpanel'}
+            aria-labelledby={desktop ? undefined : `settings-tab-${active}`}
+            initial={slide ? { x: direction * 48, opacity: 0 } : false}
+            animate={{ x: 0, opacity: 1 }}
+            transition={{ duration: 0.24, ease: [0.2, 0.8, 0.2, 1] }}
+            className="@container/panel min-w-0"
+          >
+            <current.Panel />
+          </motion.div>
         </div>
       </div>
     </div>

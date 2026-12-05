@@ -1,0 +1,82 @@
+@model RequestLogDetail
+@{
+    ViewData["Title"] = $"Request #{Model.Id}";
+}
+
+<div class="page-head">
+    <div>
+        <h1><span class="mono">@Model.Method @Model.Path</span></h1>
+        <p>
+            <span class="@RequestLogListViewModel.StatusChip(Model.StatusCode)">@Model.StatusCode</span>
+            @Model.OccurredAt.ToString("yyyy-MM-dd HH:mm:ss") UTC, took @Model.DurationMs ms
+        </p>
+    </div>
+    <div class="actions">
+        @if (Model.CallId is not null)
+        {
+            <a class="btn outline" asp-action="Index" asp-route-callId="@Model.CallId">Whole call</a>
+        }
+        <a class="btn outline" asp-action="Index">All requests</a>
+    </div>
+</div>
+
+@if (Model.Error is not null)
+{
+    <div class="banner problem">@Model.Error</div>
+}
+
+<div class="card">
+    <div class="kv"><span>Source</span><span>@RequestLogListViewModel.SourceLabel(Model.Source)</span></div>
+    <div class="kv">
+        <span>Organization</span>
+        <span>
+            @if (Model.OrganizationId is { } orgId)
+            {
+                <a asp-controller="Organizations" asp-action="Details" asp-route-id="@orgId">@(Model.OrganizationName ?? $"#{orgId}")</a>
+            }
+            else
+            {
+                <text>None</text>
+            }
+        </span>
+    </div>
+    <div class="kv"><span>User id</span><span>@(Model.UserId?.ToString() ?? "None")</span></div>
+    @if (Model.CallId is not null)
+    {
+        <div class="kv"><span>Call id</span><span class="mono">@Model.CallId</span></div>
+    }
+    @if (Model.QueryString is not null)
+    {
+        <div class="kv"><span>Query string</span><span class="mono">@Model.QueryString</span></div>
+    }
+    <div class="kv"><span>Client IP</span><span class="mono">@(Model.ClientIp ?? "Unknown")</span></div>
+    <div class="kv"><span>User agent</span><span>@(Model.UserAgent ?? "None")</span></div>
+    <div class="kv"><span>Trace id</span><span class="mono">@Model.TraceId</span></div>
+</div>
+
+<h2>Request <small class="note">@(Model.RequestBytes is { } rb ? $"{rb:N0} bytes" : "")</small></h2>
+<div class="card">
+    <h3>Headers</h3>
+    <pre class="log-body">@LogBodyFormatter.Format(Model.RequestHeaders)</pre>
+    <h3>Body</h3>
+    @if (string.IsNullOrEmpty(Model.RequestBody))
+    {
+        <p class="note">No body.</p>
+    }
+    else
+    {
+        <pre class="log-body">@LogBodyFormatter.Format(Model.RequestBody)</pre>
+    }
+</div>
+
+<h2>Response <small class="note">@(Model.ResponseBytes is { } sb ? $"{sb:N0} bytes" : "")</small></h2>
+<div class="card">
+    @if (string.IsNullOrEmpty(Model.ResponseBody))
+    {
+        <p class="note">No body.</p>
+    }
+    else
+    {
+        <pre class="log-body">@LogBodyFormatter.Format(Model.ResponseBody)</pre>
+    }
+</div>

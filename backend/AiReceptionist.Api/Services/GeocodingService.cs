@@ -19,9 +19,11 @@ public enum GeoPrecision
 
 /// <summary>A place OpenStreetMap recognised, with the parts the coverage rules read.
 /// <paramref name="Rank"/> is Nominatim's place_rank: 30 a house or shop, 26 a street, 24 a plaza
-/// or neighbourhood, 16 a city, 12 a county, 8 a state.</summary>
+/// or neighbourhood, 16 a city, 12 a county, 8 a state. <paramref name="Bounds"/> is the
+/// rectangle the map draws around the match — for a street or a town, how far it actually reaches
+/// beyond the one point the coordinates name. Null when the map gave none.</summary>
 public record GeocodedPlace(string DisplayName, double Latitude, double Longitude, string? City, string? CountryCode,
-    int Rank = 30)
+    int Rank = 30, GeoBounds? Bounds = null)
 {
     public GeoPrecision Precision => Rank switch
     {
@@ -316,7 +318,8 @@ public class GeocodingService : IGeocodingService
             Text(element, "address", "country_code")?.ToUpperInvariant(),
             // Missing only from a server that does not report it; treated as a house, which is how
             // every match was read before the rank was.
-            (int)(Number(element, "place_rank") ?? 30));
+            (int)(Number(element, "place_rank") ?? 30),
+            ReadBounds(element));
     }
 
     private async Task<JsonElement?> GetJsonAsync(string url, CancellationToken ct)

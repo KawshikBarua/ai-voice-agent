@@ -63,9 +63,6 @@ public class AiToolsController : ControllerBase
 
     private async Task<(ToolContext? ctx, IActionResult? error)> ReadAsync(int orgId)
     {
-        using var reader = new StreamReader(Request.Body);
-        var raw = await reader.ReadToEndAsync();
-
         // Fails closed: with no secret configured nobody gets in. These endpoints read customer records
         // and book or cancel appointments for whichever organization the URL names.
         if (!VoiceAgentKeyAttribute.Matches(_config, Request.Headers[VoiceAgentKeyAttribute.HeaderName].ToString()))
@@ -74,6 +71,10 @@ public class AiToolsController : ControllerBase
                 orgId, Request.Path, Request.Headers.ContainsKey(VoiceAgentKeyAttribute.HeaderName));
             return (null, Unauthorized(new { result = "Unauthorized." }));
         }
+
+        // Read only once the caller is known to be the agent.
+        using var reader = new StreamReader(Request.Body);
+        var raw = await reader.ReadToEndAsync();
 
         var org = await _settings.GetOrganizationAsync(orgId);
         if (org is null)
@@ -237,22 +238,10 @@ public class AiToolsController : ControllerBase
     private static string SeverityFor(DateTime startLocal, DateTime nowLocal) =>
         startLocal.Date == nowLocal.Date ? AlertSeverity.Urgent : AlertSeverity.Info;
 
-    /// <summary>Loose name check so callers can't cancel strangers' appointments with just a
-    /// phone number: at least one token (≥3 chars) of the provided name must appear in the
-    /// stored customer name.</summary>
-    private static bool NameMatches(string? provided, string stored)
-    {
-        if (string.IsNullOrWhiteSpace(provided)) return false;
-        var storedLower = stored.ToLowerInvariant();
-        return provided.ToLowerInvariant()
-            .Split(' ', StringSplitOptions.RemoveEmptyEntries)
-            .Any(t => t.Length >= 3 && storedLower.Contains(t));
-    }
-
     /// <summary>
     /// Whether the name given on a call is the person a record belongs to: the first names agree,
-    /// and so do the surnames when both have one. Deliberately stricter than <see cref="NameMatches"/>
-    /// — "John Hunter" sharing a household number with "Lucy Hunter" is a different customer, and
+    /// and so do the surnames when both have one. A shared word is not enough:
+    /// "John Hunter" sharing a household number with "Lucy Hunter" is a different customer, and
     /// filing his booking under her is the mistake this exists to stop. Getting it wrong the other
     /// way costs a duplicate record somebody can merge; getting it wrong this way books a stranger.
     /// </summary>
@@ -264,7 +253,7 @@ public class AiToolsController : ControllerBase
         return a.Length == 1 || b.Length == 1 || a[^1] == b[^1];
 
         static string[] NameTokens(string? name) => (name ?? "").ToLowerInvariant()
-            .Split([' ', '-', '.', ','], StringSplitOptions.RemoveEmptyEntries)
+            .Split(new[] { ' ', '-', '.', ',' }, StringSplitOptions.RemoveEmptyEntries)
             .Select(t => new string(t.Where(char.IsLetter).ToArray()))
             .Where(t => t.Length > 0)
             .ToArray();
@@ -276,6 +265,17 @@ public class AiToolsController : ControllerBase
         string.IsNullOrWhiteSpace(name)
             ? null
             : (await _customers.ListByPhoneAsync(orgId, phone)).FirstOrDefault(c => SamePerson(name, c.Name));
+
+    /// <summary>A name and a phone number are things other people know. With this on (the default
+    /// outside Development), appointment details are read or changed only for a caller whose
+    /// caller ID is the number on the booking. Caller ID can be forged, so this raises the bar
+    /// rather than proving identity.</summary>
+    private bool CallerIdRequired =>
+        _config.GetValue<bool?>("VoiceAgent:RequireCallerId")
+        ?? !HttpContext.RequestServices.GetRequiredService<IHostEnvironment>().IsDevelopment();
+
+    private static bool OnOwnLine(ToolContext ctx, string phone) =>
+        ctx.CallerNumber is not null && SameNumber(phone, ctx.CallerNumber);
 
     // ---------- tools ----------
 
@@ -311,7 +311,8 @@ public class AiToolsController : ControllerBase
         // The address on file is what answers "same as last time" — the thing repeat customers
         // actually say instead of giving an address. Without it the agent has to make them read
         // out a street it already knows, which is the one part of the call they expected to skip.
-        var onFile = (customer.Address ?? "").Trim();
+        var mayReadAddress = !CallerIdRequired || OnOwnLine(ctx, phone);
+        var onFile = mayReadAddress ? (customer.Address ?? "").Trim() : "";
 
         return Speak(new
         {
@@ -320,7 +321,7 @@ public class AiToolsController : ControllerBase
                          ? $" Last address on file: '{onFile}'. If they say 'same as last time' or similar, read " +
                            "this back to confirm it is still right and use it as the service address — do not make " +
                            "them dictate it again. If they name anywhere different, use what they say instead."
-                         : " No address on file, so ask for one if the job needs it.") +
+                         : " Ask for the address if the job needs it.") +
                      numberNote,
             customer = new { customer.Name, customer.TotalVisits, lastVisit = customer.LastVisit?.ToString("yyyy-MM-dd") },
             last_address = onFile.Length > 0 ? onFile : null,
@@ -348,63 +349,105 @@ public class AiToolsController : ControllerBase
         if (window is null) return Speak(new { result = closed }, ctx);
 
         var duration = 30;
+        var urgent = false;
         if (Str(ctx.Args, "service") is { } serviceName &&
             await _ai.FindServiceByNameAsync(orgId, serviceName) is { } service)
-            duration = service.DurationMinutes;
-
-        var dayStartUtc = TenantTime.ToUtc(date.Date + window.Start, ctx.Tz);
-        var dayEndUtc = TenantTime.ToUtc(date.Date + window.End, ctx.Tz);
-        var taken = (await _ai.AppointmentsBetweenAsync(orgId, dayStartUtc, dayEndUtc)).ToList();
-
-        // How many appointments may run at once is a property of the slot, not of the business:
-        // it is however many employees are on duty at that moment and not already with someone.
-        // Two people working means two callers can both have noon; nobody working means neither
-        // can. Organizations with no roster keep the single business-wide capacity.
-        var roster = await _employees.LoadRosterAsync(orgId, date.Date, date.Date);
-        var capacity = Math.Max(1, ctx.Org.MaxConcurrentAppointments);
-
-        // Nobody in at all is a different answer from "we are full", and the more useful one:
-        // there is no point walking the caller through other times on a day with no staff.
-        if (roster.Enabled && roster.OnDutyOnDate(date).Count == 0)
-            return Speak(new
-            {
-                date = date.ToString("yyyy-MM-dd"),
-                result = $"No one is working on {date:dddd d MMMM yyyy}, so nothing can be booked that day. " +
-                         "Tell the caller and offer another day.",
-            }, ctx);
-
-        var open = new List<string>();
-        for (var local = date.Date + window.Start; local.AddMinutes(duration) <= date.Date + window.End; local = local.AddMinutes(30))
         {
-            if (date.Date == nowLocal.Date && local <= nowLocal) continue; // no past slots today
-            var slotStart = TenantTime.ToUtc(local, ctx.Tz);
-            var slotEnd = slotStart.AddMinutes(duration);
-            var overlapping = taken.Where(a => a.StartAt < slotEnd && a.EndAt > slotStart).ToList();
-
-            var free = roster.Enabled
-                ? StaffRoster.FreeCount(roster.OnDuty(local, local.AddMinutes(duration)), overlapping)
-                : capacity - overlapping.Count;
-            if (free > 0) open.Add(local.ToString("HH:mm"));
+            duration = service.DurationMinutes;
+            urgent = service.IsEmergency;
         }
+
+        var wanted = TenantTime.ParseWallClock(Str(ctx.Args, "time")) is { } time
+            ? date.Date + time.TimeOfDay
+            : (DateTime?)null;
+        var free = await FreeStartsAsync(orgId, ctx, date, window, duration, alsoTry: wanted);
+
+        // The caller named a time: answer for that time, and if it is gone, with the nearest ones.
+        if (wanted is { } requested)
+        {
+            return free.Contains(requested)
+                ? Speak(new
+                {
+                    date = date.ToString("yyyy-MM-dd"),
+                    result = $"{requested:HH:mm} on {date:dddd d MMMM yyyy} is free. When you book, " +
+                             $"send date {date:yyyy-MM-dd}.",
+                }, ctx)
+                : await SuggestAsync(orgId, ctx, requested, wholeDay: false, duration, urgent);
+        }
+
+        // Nothing at all that day: go straight to the next day that has room.
+        if (free.Count == 0)
+            return await SuggestAsync(orgId, ctx, date.Date + window.Start, wholeDay: true, duration, urgent);
+
+        var open = free.Select(s => s.ToString("HH:mm")).ToList();
 
         // The reply is read out by the agent, so it says the day the way a person would and tells it
         // what to do with the list. Handing over eight times with no instruction is what produces
         // the recital ("we have nine, nine thirty, ten, ten thirty…") that gives a bot away.
-        return Speak(open.Count == 0
-            ? new
-            {
-                date = date.ToString("yyyy-MM-dd"),
-                result = $"Nothing free on {date:dddd d MMMM yyyy}. Tell the caller and offer another day.",
-            }
-            : new
-            {
-                date = date.ToString("yyyy-MM-dd"),
-                result = $"Free on {date:dddd d MMMM yyyy}: {string.Join(", ", open.Take(8))}. " +
-                         "Offer two or three of these, not the whole list, and keep them for the rest " +
-                         "of the call — this date is now checked, do not check it again. When you book, " +
-                         $"send this date back as it is written here: {date:yyyy-MM-dd}.",
-                slots = open,
-            }, ctx);
+        return Speak(new
+        {
+            date = date.ToString("yyyy-MM-dd"),
+            result = $"Free on {date:dddd d MMMM yyyy}: {string.Join(", ", open.Take(8))}. " +
+                     "Offer two or three of these, not the whole list, and keep them for the rest " +
+                     "of the call. If they want a time that is not listed, check this date again with " +
+                     $"that time. When you book, send this date back as it is written here: {date:yyyy-MM-dd}.",
+            slots = open,
+        }, ctx);
+    }
+
+    /// <summary>The local start times still free on one date, for a job of this length.</summary>
+    private async Task<List<DateTime>> FreeStartsAsync(int orgId, ToolContext ctx, DateTime date, DayWindow window,
+        int minutes, int? excludeAppointmentId = null, DateTime? alsoTry = null)
+    {
+        var dayStartUtc = TenantTime.ToUtc(date.Date + window.Start, ctx.Tz);
+        var dayEndUtc = TenantTime.ToUtc(date.Date + window.End, ctx.Tz);
+        var taken = (await _ai.AppointmentsBetweenAsync(orgId, dayStartUtc, dayEndUtc))
+            .Where(a => a.Id != excludeAppointmentId)
+            .ToList();
+
+        // How many appointments may run at once is a property of the slot, not of the business:
+        // it is however many employees are on duty at that moment and not already with someone.
+        // Organizations with no roster keep the single business-wide capacity.
+        var roster = await _employees.LoadRosterAsync(orgId, date.Date, date.Date);
+        var capacity = Math.Max(1, ctx.Org.MaxConcurrentAppointments);
+
+        return SlotFinder.FreeStarts(date, window, minutes, roster, capacity, taken, ctx.Tz,
+            TenantTime.NowLocal(ctx.Tz), alsoTry);
+    }
+
+    /// <summary>The reply for a time that cannot be had: the nearest free times that day, or else
+    /// the first ones on the next day with room, looking up to a week ahead.</summary>
+    /// <param name="excludeAppointmentId">The appointment being moved, which must not block itself.</param>
+    private async Task<IActionResult> SuggestAsync(int orgId, ToolContext ctx, DateTime requested, bool wholeDay,
+        int minutes, bool urgent, int? excludeAppointmentId = null)
+    {
+        var options = new List<DateTime>();
+        // A whole day comes here only once it is known to be full, so the search starts the day after.
+        for (var ahead = wholeDay ? 1 : 0; ahead <= 7 && options.Count == 0; ahead++)
+        {
+            var day = requested.Date.AddDays(ahead);
+            var (window, _) = await ResolveDayAsync(orgId, ctx.Org, day);
+            if (window is null) continue;
+
+            // On a later day, aim for the same time of day, and offer exactly that if it is free.
+            var sameTime = day + requested.TimeOfDay;
+            var free = await FreeStartsAsync(orgId, ctx, day, window, minutes, excludeAppointmentId,
+                alsoTry: wholeDay ? null : sameTime);
+            options = wholeDay ? free.Take(2).ToList()
+                : ahead > 0 && free.Contains(sameTime) ? [sameTime]
+                : SlotFinder.Nearest(free, sameTime);
+        }
+
+        // Now and then, not every time, and never on an urgent job.
+        var playful = !urgent && Random.Shared.Next(3) == 0;
+
+        return Speak(new
+        {
+            date = options.Count > 0 ? options[0].ToString("yyyy-MM-dd") : null,
+            result = BusySlotReply.For(requested, wholeDay, options, playful,
+                excludeAppointmentId is null ? "date" : "new_date"),
+            slots = options.Select(o => o.ToString("HH:mm")).ToList(),
+        }, ctx);
     }
 
     /// <summary>
@@ -519,8 +562,10 @@ public class AiToolsController : ControllerBase
                 PrecisionNote(area),
 
             ServiceAreaStatus.OutOfRange =>
-                $"'{area.Place!.DisplayName}' is in {area.Place.City}, where {area.Branch!.Name} works, but about " +
-                $"{Miles(area.DistanceMiles)} out — beyond the {Miles(area.Branch.CoverageRadiusMiles)} it normally " +
+                // Not "in <city>": a verdict reached on how far a street or town reaches is not in
+                // any city a branch covers, and the map does not always name one anyway.
+                $"'{area.Place!.DisplayName}' is near the area {area.Branch!.Name} covers, but about " +
+                $"{Miles(area.DistanceMiles)} from its centre — beyond the {Miles(area.Branch.CoverageRadiusMiles)} it normally " +
                 "travels. Take the booking anyway, and tell them plainly that it is outside the usual area so a " +
                 "colleague will ring back to confirm it. Do not promise it is definitely going ahead." +
                 PrecisionNote(area),
@@ -617,8 +662,10 @@ public class AiToolsController : ControllerBase
         if (service is null)
             return Speak(new { result = $"No service matching '{serviceName}' was found. Ask which listed service they want." }, ctx);
 
+        var urgent = service.IsEmergency ||
+                     string.Equals(Str(ctx.Args, "is_emergency"), "true", StringComparison.OrdinalIgnoreCase);
         if (startLocal.TimeOfDay < window.Start || startLocal.TimeOfDay + TimeSpan.FromMinutes(service.DurationMinutes) > window.End)
-            return Speak(new { result = $"That time is outside business hours ({window.Start:hh\\:mm}–{window.End:hh\\:mm}). Offer a time within hours." }, ctx);
+            return await SuggestAsync(orgId, ctx, startLocal, wholeDay: false, service.DurationMinutes, urgent);
 
         var startUtc = TenantTime.ToUtc(startLocal, ctx.Tz);
         var endUtc = startUtc.AddMinutes(service.DurationMinutes);
@@ -631,11 +678,7 @@ public class AiToolsController : ControllerBase
         {
             var onDuty = roster.OnDuty(startLocal, startLocal.AddMinutes(service.DurationMinutes));
             if (onDuty.Count == 0)
-                return Speak(new
-                {
-                    result = $"No one is working at {startLocal:HH:mm} on {startLocal:dddd d MMMM yyyy}, so that " +
-                             "cannot be booked. Use check_availability for that day and offer a time it gives back.",
-                }, ctx);
+                return await SuggestAsync(orgId, ctx, startLocal, wholeDay: false, service.DurationMinutes, urgent);
             assignment = SlotAssignment.Any(onDuty.Select(e => e.Id));
         }
 
@@ -664,13 +707,12 @@ public class AiToolsController : ControllerBase
             // beside it rather than over it, so the words they used are never lost.
             AreaStatus = area.StoredStatus,
             ServiceLocationJson = area.ToJson(),
-            IsEmergency = service.IsEmergency ||
-                          string.Equals(Str(ctx.Args, "is_emergency"), "true", StringComparison.OrdinalIgnoreCase),
+            IsEmergency = urgent,
             Notes = Str(ctx.Args, "notes") is { } n ? $"[AI] {n}" : "[AI] Booked during phone call",
         };
         var appointmentId = await _appointments.TryCreateAsync(appointment, assignment);
         if (appointmentId is null)
-            return Speak(new { result = "That time was just taken. Use check_availability to offer alternatives." }, ctx);
+            return await SuggestAsync(orgId, ctx, startLocal, wholeDay: false, service.DurationMinutes, urgent);
 
         // TryCreateAsync writes back whoever it settled on, so the caller is told who they are
         // seeing rather than just that they are in the diary.
@@ -775,22 +817,22 @@ public class AiToolsController : ControllerBase
         // Whoever has the appointment keeps it if they are working the new time and free then;
         // otherwise it moves to someone who is. Being moved to a different day should not have to
         // mean being moved to a different person.
+        var minutes = (int)(appt.EndAt - appt.StartAt).TotalMinutes;
+        if (newLocal.TimeOfDay < window.Start || newLocal.TimeOfDay + TimeSpan.FromMinutes(minutes) > window.End)
+            return await SuggestAsync(orgId, ctx, newLocal, wholeDay: false, minutes, appt.IsEmergency, appt.Id);
+
         var roster = await _employees.LoadRosterAsync(orgId, newLocal.Date, newLocal.Date);
         SlotAssignment? assignment = null;
         if (roster.Enabled)
         {
             var onDuty = roster.OnDuty(newLocal, newLocal + (appt.EndAt - appt.StartAt));
             if (onDuty.Count == 0)
-                return Speak(new
-                {
-                    result = $"No one is working at {newLocal:HH:mm} on {newLocal:dddd d MMMM yyyy}. " +
-                             "Use check_availability for that day and offer a time it gives back.",
-                }, ctx);
+                return await SuggestAsync(orgId, ctx, newLocal, wholeDay: false, minutes, appt.IsEmergency, appt.Id);
             assignment = SlotAssignment.Any(onDuty.Select(e => e.Id)).Preferring(appt.EmployeeId);
         }
 
         if (!await _appointments.TryRescheduleAsync(orgId, appt.Id, newStartUtc, newEndUtc, assignment))
-            return Speak(new { result = "The new time is not available. Use check_availability to offer alternatives." }, ctx);
+            return await SuggestAsync(orgId, ctx, newLocal, wholeDay: false, minutes, appt.IsEmergency, appt.Id);
 
         await _customers.AddTimelineEventAsync(new TimelineEvent
         {
@@ -881,6 +923,10 @@ public class AiToolsController : ControllerBase
         if (phone is null)
             return (null, problem!);
 
+        if (CallerIdRequired && !OnOwnLine(ctx, phone))
+            return (null, "Appointment details can only be given or changed on a call from the phone number " +
+                          "on the booking. Tell the caller, and offer to transfer them to a person.");
+
         var onNumber = await _customers.ListByPhoneAsync(orgId, phone);
         if (onNumber.Count == 0)
             return (null, "No customer found with that phone number.");
@@ -889,10 +935,10 @@ public class AiToolsController : ControllerBase
         // look-up on the caller's own line, with one person on it, may go ahead without one: anyone
         // can say somebody else's number, and a change never goes ahead on a number alone.
         var name = Str(ctx.Args, "name");
-        var ownLine = ctx.CallerNumber is not null && SameNumber(phone, ctx.CallerNumber);
+        var ownLine = OnOwnLine(ctx, phone);
         var customer = onNumber.Count == 1 && !requireName && ownLine
             ? onNumber[0]
-            : onNumber.FirstOrDefault(c => NameMatches(name, c.Name));
+            : onNumber.FirstOrDefault(c => SamePerson(name, c.Name));
         if (customer is null)
             return (null, "The name does not match this phone number's record. Ask the caller to confirm " +
                           "the full name on the appointment; if it still does not match, transfer to a human.");

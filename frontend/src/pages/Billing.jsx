@@ -81,7 +81,7 @@ function PlanFacts({ plan, isCurrent }) {
           <>
             {' · '}
             {plan.overageRatePerMinute > 0
-              ? `${plan.overageRatePerMinute} ${plan.currency} for each minute past that`
+              ? `${exact(plan.overageRatePerMinute, plan.currency)} for each minute past that`
               : 'extra minutes are not charged'}
           </>
         )}
@@ -362,7 +362,7 @@ function PeriodRow({ p }) {
               {p.overageMinutes.toLocaleString()} min over
             </span>
             {p.overageAmount > 0
-              ? ` at ${p.overageRatePerMinute} ${p.currency}/min = ${exact(p.overageAmount, p.currency)}`
+              ? ` at ${exact(p.overageRatePerMinute, p.currency)}/min = ${exact(p.overageAmount, p.currency)}`
               : ' — not charged'}
           </>
         )}
@@ -771,7 +771,7 @@ export default function Billing() {
                 <div className="flex justify-between">
                   <dt className="text-muted">Each extra minute</dt>
                   <dd className="font-semibold tabular-nums">
-                    {s.overageRatePerMinute > 0 ? `${s.overageRatePerMinute} ${cur}` : 'Not charged'}
+                    {s.overageRatePerMinute > 0 ? exact(s.overageRatePerMinute, cur) : 'Not charged'}
                   </dd>
                 </div>
               </dl>

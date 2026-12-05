@@ -109,7 +109,9 @@ export default function PushPrompt() {
         transition={{ duration: 0.28, ease: 'easeOut' }}
         className="mb-4 rounded-card border border-line bg-card p-4 shadow-sm sm:p-5"
       >
-        <div className="flex flex-wrap items-start gap-3">
+        {/* Icon and words on one line; the two buttons drop to a row of their own below sm.
+            Side by side at 390px they left the sentence a 90px column, one word to a line. */}
+        <div className="grid grid-cols-[auto_1fr] items-start gap-x-3 gap-y-3 sm:flex sm:flex-wrap">
           <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-brand-soft">
             <svg viewBox="0 0 24 24" className="h-[18px] w-[18px]" fill="none" stroke="currentColor"
               strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
@@ -128,7 +130,7 @@ export default function PushPrompt() {
             {note && <p className="mt-2 text-xs text-ink-soft">{note}</p>}
           </div>
 
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="col-span-2 grid grid-flow-col auto-cols-fr gap-2 sm:flex sm:shrink-0 sm:items-center">
             {state === 'off' && (
               <PillButton variant="primary" onClick={turnOn} disabled={busy}>
                 {busy ? 'Turning on…' : 'Turn on'}

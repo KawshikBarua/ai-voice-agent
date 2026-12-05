@@ -33,9 +33,19 @@ public class CallsController : ControllerBase
         _appointments = appointments;
     }
 
+    /// <summary>
+    /// Calls, newest first. <paramref name="search"/> matches the caller's number and the linked
+    /// customer's name, phone and email; <paramref name="from"/> and <paramref name="to"/> are days
+    /// (yyyy-MM-dd, both included) on the business's own calendar.
+    /// </summary>
     [HttpGet]
-    public async Task<IActionResult> List([FromQuery] string? cursor, [FromQuery] int pageSize = 20)
+    public async Task<IActionResult> List([FromQuery] string? search, [FromQuery] string? from,
+        [FromQuery] string? to, [FromQuery] string? cursor, [FromQuery] int pageSize = 20)
     {
+        var org = await _settings.GetOrganizationAsync(_tenant.OrganizationId);
+        if (!ListFilter.TryCreate(search, from, to, TenantTime.Resolve(org?.Timezone), out var filter, out var error))
+            return BadRequest(ApiResponse<object>.Fail(error!));
+
         KeysetCursor? after = null;
         if (!string.IsNullOrEmpty(cursor))
         {
@@ -46,7 +56,7 @@ public class CallsController : ControllerBase
         }
 
         return Ok(ApiResponse<CursorPage<CallLog>>.Ok(
-            await _calls.ListAsync(_tenant.OrganizationId, after, Math.Clamp(pageSize, 1, 100))));
+            await _calls.ListAsync(_tenant.OrganizationId, filter, after, Math.Clamp(pageSize, 1, 100))));
     }
 
     [HttpGet("{id:int}")]
