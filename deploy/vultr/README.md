@@ -23,7 +23,7 @@ Every command below runs in PowerShell **on your PC, from the project folder**
 1. **Update the .NET SDK.** The server gets .NET security fixes only through what your PC bundles,
    and `publish.ps1` refuses to release a runtime that misses one:
 
-       winget upgrade Microsoft.DotNet.SDK.10
+       winget install Microsoft.DotNet.SDK.10
 
    Open a new PowerShell window afterwards.
 2. **Make an SSH key**, if you have none (`~\.ssh\id_ed25519.pub` missing). A passphrase is optional:
@@ -213,5 +213,5 @@ Practise a restore once:
 Roll back a bad release: stop the services, rename `/opt/frontly/api.previous` and
 `admin.previous` back to `api` and `admin`, start them. Database changes are not rolled back.
 
-Each month, after Microsoft's .NET update (second Tuesday), run `winget upgrade
+Each month, after Microsoft's .NET update (second Tuesday), run `winget install
 Microsoft.DotNet.SDK.10` on your PC and publish again: that is how the server gets .NET fixes.

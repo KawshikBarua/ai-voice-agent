@@ -78,7 +78,7 @@ try {
 Write-Host "==> .NET runtime in the bundle: $bundled$(if ($latest) { " (latest: $latest)" })"
 if ($latest -and $bundled -lt $latest) {
     $message = ".NET $latest has security fixes the bundle ($bundled) lacks. Update the SDK on this PC " +
-        "(winget upgrade Microsoft.DotNet.SDK.$($bundled.Major)), open a new terminal and publish again."
+        "(winget install Microsoft.DotNet.SDK.$($bundled.Major)), open a new terminal and publish again."
     if (-not $AllowOutdatedRuntime) { throw "$message Or add -AllowOutdatedRuntime." }
     Write-Warning $message
 }
