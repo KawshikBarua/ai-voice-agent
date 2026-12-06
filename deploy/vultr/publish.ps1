@@ -89,12 +89,15 @@ Copy-Item (Join-Path $repo 'frontend\dist') $webroot -Recurse
 
 if (-not $SkipLanding) {
     Write-Host '==> Landing page'
-    $env:VITE_CONTENT_API = "https://admin.$Domain"
+    $env:VITE_CONTENT_API = "https://$Domain"   # nginx passes /api/landing-content to the console
     try { Build-Site 'landing' } finally { Remove-Item Env:VITE_CONTENT_API }
     Copy-Item (Join-Path $repo 'landing\dist') (Join-Path $stage 'landing') -Recurse
 }
 
-Invoke-Native 'tar' { tar -czf $bundle -C $stage . }
+# Windows' own tar: Git's GNU tar, if it comes first on PATH, reads "C:\..." as a remote host.
+$tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+if (-not (Test-Path $tar)) { $tar = 'tar' }
+Invoke-Native 'tar' { & $tar -czf $bundle -C $stage . }
 Write-Host "==> Bundle: $bundle"
 if ($PackageOnly) { exit 0 }
 

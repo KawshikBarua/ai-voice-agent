@@ -5,8 +5,8 @@ One Ubuntu server runs everything except the voice agent, which stays on LiveKit
 | Address | Serves |
 | --- | --- |
 | `app.yourdomain.com` | Web app and API |
-| `admin.yourdomain.com` | Super admin console |
 | `yourdomain.com` | Landing page |
+| *(no public address)* | Super admin console: only through an SSH tunnel from your PC (`admin.ps1`) |
 
 Every command below runs in PowerShell **on your PC, from the project folder**
 (`D:\Project\ai-voice-agent`) unless it says otherwise. Replace `SERVER_IP` and `yourdomain.com`.
@@ -17,6 +17,7 @@ Every command below runs in PowerShell **on your PC, from the project folder**
 | `copy-database.ps1` | Copies your PC's database to the server | Once, optional |
 | `publish.ps1` | Builds everything and releases it | Every release |
 | `point-agent.ps1` | Points the LiveKit Cloud voice agent at the server | Once, after HTTPS |
+| `admin.ps1` | Opens the super admin console in your browser, privately | Whenever you need it |
 
 ## 0. On your PC, before you start
 
@@ -51,9 +52,10 @@ HTTPS. If you add one anyway, allow ports 22, 80 and 443.
 
 ## 2. Point DNS at the server
 
-At your domain's DNS provider add **A records** for `@`, `www`, `app` and `admin`, each with the
-server's IP. If the landing page is hosted elsewhere, add only `app` and `admin`, and add
-`-SkipLanding` to every `publish.ps1` command. Check (it can take a few minutes):
+At your domain's DNS provider add **A records** for `app`, `@` and `www`, each with the server's
+IP. If the landing page is hosted elsewhere, add only `app`, and add `-SkipLanding` to every
+`publish.ps1` command. On Cloudflare, set each record to **DNS only** (grey cloud). The console
+needs no record: it has no public address. Check (it can take a few minutes):
 
     Resolve-DnsName app.yourdomain.com
 
@@ -134,16 +136,22 @@ for every later release.
 
 On the server (it asks for an email for expiry notices, and for you to accept Let's Encrypt's terms):
 
-    ssh -t root@SERVER_IP "certbot --nginx --redirect -d app.yourdomain.com -d admin.yourdomain.com -d yourdomain.com -d www.yourdomain.com"
+    ssh -t root@SERVER_IP "certbot --nginx --redirect -d app.yourdomain.com -d yourdomain.com -d www.yourdomain.com"
 
-Leave out names you did not point here. Certificates renew by themselves. Sign-in does not work
+Leave out the last two if the landing page is hosted elsewhere. Certificates renew by themselves. Sign-in does not work
 until HTTPS is on.
 
 The passwords for the two built-in accounts:
 
     ssh root@SERVER_IP "grep Seed__ /etc/frontly/api.env"
 
-- **Console** — https://admin.yourdomain.com — `superadmin@demo.com` with `Seed__SuperAdminPassword`.
+- **Console** — `superadmin@demo.com` with `Seed__SuperAdminPassword`. It has no public address;
+  open it from your PC with the command below. It opens http://localhost:5301 in your browser
+  (Chrome, Edge or Firefox) through an encrypted SSH tunnel, so only a PC with your SSH key can
+  reach it. Keep that PowerShell window open while you use the console.
+
+      .\deploy\vultr\admin.ps1 -Server root@SERVER_IP
+
 - **Web app** — https://app.yourdomain.com — `admin@demo.com` with `Seed__AdminPassword` (the demo
   business), or your own accounts if you copied your data.
 
@@ -157,7 +165,7 @@ Add the key it prints to your authenticator app, put it after `ConsoleMfa__TotpS
 
 ## 8. Connect the voice agent
 
-1. Console → **LiveKit**: enter the project URL and the **new** API key and secret from step 0.
+1. Console (`admin.ps1`) → **LiveKit**: enter the project URL and the **new** API key and secret from step 0.
 2. Point the agent on LiveKit Cloud at the server (it reads the agent key from the server, restarts
    the agent, and removes the ngrok tunnel task that exposed the API on your PC):
 
@@ -196,7 +204,7 @@ Practise a restore once:
 
 ## Final check
 
-- https://app.yourdomain.com/health says `Healthy`; the padlock shows on all three addresses.
+- https://app.yourdomain.com/health says `Healthy`, with the padlock (and on the landing page, if served here).
 - Sign in to the web app and the console (with the two-step code).
 - A test call from the console is answered, and appears under Calls.
 - *Forgot password* on the web app sends an email.
