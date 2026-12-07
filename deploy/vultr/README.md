@@ -18,6 +18,8 @@ Every command below runs in PowerShell **on your PC, from the project folder**
 | `publish.ps1` | Builds everything and releases it | Every release |
 | `point-agent.ps1` | Points the LiveKit Cloud voice agent at the server | Once, after HTTPS |
 | `admin.ps1` | Opens the super admin console in your browser, privately | Whenever you need it |
+| `set-console-login.ps1` | Changes the console's sign-in email and password (it asks for the password) | When you want your own sign-in |
+| `security-check.ps1` | Shows who logged in to the server, who tried to, and the server's health. Changes nothing | Whenever you like, weekly is good |
 
 ## 0. On your PC, before you start
 
