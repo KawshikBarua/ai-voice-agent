@@ -23,6 +23,16 @@ $Domain = ($Domain -replace '^https?://', '').Trim('/').ToLowerInvariant()
 $apiUrl = "https://app.$Domain"
 $agent = (Resolve-Path (Join-Path $PSScriptRoot '..\..\agent')).Path
 
+# Windows PowerShell turns a native tool's stderr into errors, and lk prints notices there;
+# judge tools by exit code instead.
+function Invoke-Native([string]$Name, [scriptblock]$Command) {
+    $ErrorActionPreference = 'Continue'
+    & $Command 2>&1 | ForEach-Object {
+        if ($_ -is [Management.Automation.ErrorRecord]) { $_.Exception.Message } else { $_ }
+    }
+    if ($LASTEXITCODE) { throw "$Name failed (exit $LASTEXITCODE)." }
+}
+
 # ---------- Is the API up, over HTTPS? ----------
 try {
     $health = Invoke-WebRequest "$apiUrl/health" -UseBasicParsing -TimeoutSec 20
@@ -60,16 +70,18 @@ $secrets = Join-Path $env:TEMP 'frontly-agent-secrets.env'
     "AGENT_NAME=$agentName",
     'AGENT_IDLE_PROCESSES=2'
 ))
+# lk saves livekit.toml in the current folder, so run it from the agent folder.
+Push-Location $agent
 try {
     if (Test-Path (Join-Path $agent 'livekit.toml')) {
         Write-Host '==> Updating the cloud agent (lk agent update; it restarts)'
-        lk agent update --secrets-file $secrets $agent
+        Invoke-Native 'lk agent update' { lk agent update --secrets-file $secrets $agent }
     } else {
         Write-Host '==> Creating the cloud agent (lk agent create)'
-        lk agent create --region us-east --secrets-file $secrets $agent
+        Invoke-Native 'lk agent create' { lk agent create --region us-east --secrets-file $secrets $agent }
     }
-    if ($LASTEXITCODE) { throw "The LiveKit CLI failed (exit $LASTEXITCODE)." }
 } finally {
+    Pop-Location
     Remove-Item $secrets -ErrorAction SilentlyContinue
     Remove-Item Env:LIVEKIT_API_SECRET -ErrorAction SilentlyContinue
 }
