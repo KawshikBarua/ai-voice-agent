@@ -85,8 +85,12 @@ public static class Display
     {
         "Missed" => "chip danger",
         "Transferred" => "chip warn",
+        "InProgress" => "chip accent",
         _ => "chip ok",
     };
+
+    /// <summary>A call status as words: a call still on the line reads "In progress".</summary>
+    public static string CallStatusLabel(string status) => status == "InProgress" ? "In progress" : status;
 
     public static string AppointmentChip(string status) => status switch
     {

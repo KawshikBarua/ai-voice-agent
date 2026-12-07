@@ -193,7 +193,8 @@ export async function callTool(call: CallInfo, name: string, args: unknown): Pro
   throw new Error(`Tool ${name} failed for organization ${call.orgId}: ${response.status} ${body}`);
 }
 
-/** What the agent knows about a call once it has ended. Times are Unix milliseconds. */
+/** What the agent knows about a call, while it runs or once it has ended. Times are Unix milliseconds;
+ * while the call runs, `endedAtMs` is the moment of the report. */
 export interface CallReport {
   callId: string;
   fromNumber?: string;
@@ -204,27 +205,40 @@ export interface CallReport {
   transcript?: string;
   summary?: string;
   recordingUrl?: string;
+  /** The call is still going. Puts it on record from its first moment and keeps its length current,
+   * so its minutes count while it runs and are billed even if no report of its end ever arrives. */
+  inProgress?: boolean;
 }
 
+/** How often a live call's length is sent to the API. The API closes a call it has heard nothing about
+ * for two minutes at the length last sent, so this must stay well under that. */
+export const PROGRESS_INTERVAL_MS = 30_000;
+
 /**
- * Hands a finished call to the Frontly API, a few times if it has to: this is what the call's history
- * and minutes are built from. LiveKit's webhook records the phone calls this does not get through for,
- * without the transcript.
+ * Hands a call to the Frontly API, retrying up to `attempts` times: this is what the call's history
+ * and minutes are built from. LiveKit's webhook records the phone calls the final report does not get
+ * through for, without the transcript.
  */
-export async function reportCall(orgId: number, report: CallReport): Promise<void> {
+export async function reportCall(orgId: number, report: CallReport, attempts = 3): Promise<void> {
   for (let attempt = 1; ; attempt++) {
     try {
       const response = await fetch(`${apiBase()}/api/v1/voice/agent/${orgId}/calls`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Agent-Key': setting('FRONTLY_AGENT_KEY') },
         body: JSON.stringify(report),
-        signal: AbortSignal.timeout(10_000),
+        signal: AbortSignal.timeout(report.inProgress ? 5_000 : 10_000),
       });
       if (response.ok) return;
       throw new Error(`${response.status} ${await response.text()}`);
     } catch (error) {
-      if (attempt === 3) throw error;
+      if (attempt >= attempts) throw error;
       await new Promise((resolve) => setTimeout(resolve, attempt * 2_000));
     }
   }
+}
+
+/** One report of a call that is still going. Tried once: the next one is only half a minute away. */
+export function reportCallProgress(orgId: number,
+  report: Pick<CallReport, 'callId' | 'fromNumber' | 'webCall' | 'startedAtMs' | 'endedAtMs'>): Promise<void> {
+  return reportCall(orgId, { ...report, transferred: false, inProgress: true }, 1);
 }

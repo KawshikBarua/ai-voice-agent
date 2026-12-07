@@ -8,9 +8,11 @@ using Microsoft.AspNetCore.Mvc;
 
 namespace AiReceptionist.Api.Controllers;
 
-/// <summary>What the voice agent knows about a call once it has ended. Times are Unix milliseconds.</summary>
+/// <summary>What the voice agent knows about a call, while it runs (<paramref name="InProgress"/>) or once
+/// it has ended. Times are Unix milliseconds; while the call runs, <paramref name="EndedAtMs"/> is the
+/// moment of the report. An agent that predates in-progress reports leaves it out, which reads as false.</summary>
 public record CallReport(string? CallId, string? FromNumber, bool WebCall, long StartedAtMs, long EndedAtMs,
-    bool Transferred, string? Transcript, string? Summary, string? RecordingUrl);
+    bool Transferred, string? Transcript, string? Summary, string? RecordingUrl, bool InProgress = false);
 
 /// <summary>
 /// The API side of the LiveKit voice agent (the Node worker in /agent).
@@ -154,9 +156,10 @@ public class VoiceAgentController : ControllerBase
     }
 
     /// <summary>
-    /// The agent's report of a call that has just ended: what history and billed minutes are built
-    /// from. LiveKit's webhook records the same call if this never arrives (see
-    /// <see cref="LiveKitWebhookController"/>), and either can be first.
+    /// The agent's reports of a call: as it starts and every half minute while it runs (in progress), and
+    /// once it has ended. What history and billed minutes are built from. LiveKit's webhook records the
+    /// same call if the final report never arrives (see <see cref="LiveKitWebhookController"/>), and
+    /// either can be first; a call that stops reporting is closed by <see cref="Services.QuietCallWorker"/>.
     /// </summary>
     [HttpPost("agent/{orgId:int}/calls")]
     [VoiceAgentKey]
@@ -175,7 +178,9 @@ public class VoiceAgentController : ControllerBase
                 ? DateTimeOffset.FromUnixTimeMilliseconds(report.StartedAtMs).UtcDateTime
                 : DateTime.UtcNow,
             DurationSeconds = CallDuration.Resolve(report.StartedAtMs, report.EndedAtMs),
-            Status = report.Transferred ? "Transferred" : "Completed",
+            InProgress = report.InProgress,
+            Status = report.InProgress ? CallStatus.InProgress
+                : report.Transferred ? CallStatus.Transferred : CallStatus.Completed,
             Transcript = string.IsNullOrWhiteSpace(report.Transcript) ? null : report.Transcript,
             Summary = string.IsNullOrWhiteSpace(report.Summary) ? null : report.Summary,
             RecordingUrl = string.IsNullOrWhiteSpace(report.RecordingUrl) ? null : report.RecordingUrl,

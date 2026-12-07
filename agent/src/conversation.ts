@@ -44,6 +44,32 @@ export const SILENT_FAREWELL = "I'll let you go for now. Feel free to call back 
 export const TROUBLE_MESSAGE =
   "Sorry, I'm having trouble on my end and can't help right now. Please call back in a few minutes. Bye for now.";
 
+/** Calls end on their own after this many minutes unless MAX_CALL_MINUTES says otherwise. */
+export const DEFAULT_MAX_CALL_MINUTES = 10;
+
+/**
+ * The longest a call may run, in milliseconds, from MAX_CALL_MINUTES. Without a limit, a caller who
+ * keeps talking, or hold music the agent hears as speech, keeps the line open and the minutes
+ * running for as long as it lasts. Anything that is not a positive number gives the default.
+ */
+export function maxCallMs(setting: string | undefined): number {
+  const minutes = Number(setting?.trim() || NaN);
+  return (Number.isFinite(minutes) && minutes > 0 ? minutes : DEFAULT_MAX_CALL_MINUTES) * 60_000;
+}
+
+/** How long before the limit the model is told to start wrapping up. */
+export const WRAP_UP_NOTICE_MS = 60_000;
+
+/** What the model is told a minute before the limit, so the caller is not cut off mid-booking. */
+export const WRAP_UP_NOTE =
+  'About one minute of this call is left: calls end automatically at the time limit. Finish what the ' +
+  'caller is doing now, such as confirming a booking or taking a message, and do not start anything new. ' +
+  'If they have more to ask, tell them briefly that they are welcome to call back.';
+
+/** Said as the time limit ends the call, unless the agent has just said goodbye itself. */
+export const TIME_LIMIT_FAREWELL =
+  "I'm sorry, we've reached the time limit for this call. Please call back if there's anything else. Goodbye.";
+
 /** The first phrase in quotes in a line of text: `like 'let me have a look' — one short phrase`. */
 function quotedPhrase(text: string | null | undefined): string | undefined {
   const match = /(?:^|\s)['‘"“](.+?)['’"”](?=\s|[—–,.;:!?]|$)/.exec(text ?? '');

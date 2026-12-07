@@ -10,8 +10,12 @@ import { SipClient } from 'livekit-server-sdk';
 import { availableParallelism } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { summarizeCall, transcriptOf, uploadRecording } from './call-report.ts';
+import { hangUpAtTimeLimit } from './call-limit.ts';
 import { FAREWELL, SILENT_FAREWELL, TROUBLE_MESSAGE, callerSoundsFinished, saidGoodbye } from './conversation.ts';
-import { type AgentConfig, type CallInfo, OUTAGE_MESSAGE, configForCall, openingLine, reportCall } from './frontly.ts';
+import {
+  type AgentConfig, type CallInfo, OUTAGE_MESSAGE, PROGRESS_INTERVAL_MS, configForCall, openingLine, reportCall,
+  reportCallProgress,
+} from './frontly.ts';
 import { EXPRESSIVE, llmOptionsFor, ttsVoiceFor } from './models.ts';
 import { type CallControls, createStageAgent } from './receptionist.ts';
 
@@ -117,6 +121,7 @@ export default defineAgent({
     const words = trackWords(session);
     const controls = callControls(ctx, session, call, words, phoneCall);
     hangUpOnSilence(session, controls, words);
+    hangUpAtTimeLimit(ctx, session, controls, startedAtMs);
 
     reportWhenOver(ctx, session, config, call, controls, caller.identity, startedAtMs);
 
@@ -198,14 +203,33 @@ function trackWords(session: voice.AgentSession): CallWords {
 }
 
 /**
- * Reports the call to the Frontly API once it is over: when it ended, what was said, a summary, and
- * the recording if there is somewhere to keep it. The caller is measured from when they joined to when
- * they left, not to when this runs, which can be seconds later.
+ * Reports the call to the Frontly API while it runs and once it is over.
+ *
+ * While it runs: at once, then every half minute, with its length so far. The call is on record from
+ * its first moment, its minutes count while it is still going, and if the report at the end never gets
+ * through, the API closes the call at the length last sent rather than losing it.
+ *
+ * Once it is over: when it ended, what was said, a summary, and the recording if there is somewhere to
+ * keep it. The caller is measured from when they joined to when they left, not to when this runs, which
+ * can be seconds later.
  */
 function reportWhenOver(ctx: JobContext, session: voice.AgentSession, config: AgentConfig, call: CallInfo,
   controls: CallControls, callerIdentity: string, startedAtMs: number) {
+  const about = { callId: call.callId, fromNumber: call.fromNumber, webCall: !call.toNumber, startedAtMs };
   let endedAtMs = 0;
-  const callOver = () => { endedAtMs ||= Date.now(); };
+
+  const reportProgress = () => {
+    if (endedAtMs) return;
+    reportCallProgress(call.orgId, { ...about, endedAtMs: Date.now() })
+      .catch((error) => console.warn(`[${call.callId}] could not report the call in progress: ${error}`));
+  };
+  reportProgress();
+  const progress = setInterval(reportProgress, PROGRESS_INTERVAL_MS);
+
+  const callOver = () => {
+    endedAtMs ||= Date.now();
+    clearInterval(progress);
+  };
   ctx.room.on(RoomEvent.ParticipantDisconnected, (participant) => {
     if (participant.identity === callerIdentity) callOver();
   });
@@ -231,11 +255,7 @@ function reportWhenOver(ctx: JobContext, session: voice.AgentSession, config: Ag
     ]);
 
     await reportCall(call.orgId, {
-      callId: call.callId,
-      fromNumber: call.fromNumber,
-      // A phone call always knows the number it dialled.
-      webCall: !call.toNumber,
-      startedAtMs,
+      ...about,
       endedAtMs,
       transferred: controls.transferred,
       transcript,

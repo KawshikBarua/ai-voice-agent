@@ -16,7 +16,10 @@ const PAGE_SIZE = 50
 const TONES = ['lavender', 'mint', 'cream']
 
 const dur = (s) => (s >= 60 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${s}s`)
-const tone = (status) => (status === 'Missed' ? 'red' : status === 'Transferred' ? 'cream' : 'mint')
+const tone = (status) =>
+  status === 'Missed' ? 'red' : status === 'Transferred' ? 'cream' : status === 'InProgress' ? 'dark' : 'mint'
+/** A call still on the line shows its length so far, which the next report moves on. */
+const statusLabel = (status) => (status === 'InProgress' ? 'In progress' : status)
 
 /** The opened call. `call` is the full record — the list carries only the summary row, so the
  *  transcript, AI summary and recording arrive here, for this one call, when it is opened. */
@@ -120,7 +123,7 @@ function CallTable({ calls, loading, expanded, onToggle, detail, suggestionByCal
                 <td className={`${tableCell} text-right tabular-nums`}>{dur(c.durationSeconds)}</td>
                 <td className={tableCell}>
                   <span className="flex items-center gap-1.5">
-                    <Chip tone={tone(c.status)}>{c.status}</Chip>
+                    <Chip tone={tone(c.status)}>{statusLabel(c.status)}</Chip>
                     {suggestion && <Chip tone="lavender">Action suggested</Chip>}
                   </span>
                 </td>
@@ -178,7 +181,7 @@ function CallCards({ calls, expanded, onToggle, detail, suggestionByCall }) {
                   the longer of the two and stands down first on a narrow screen. */}
               {suggestion && <span className="hidden shrink-0 sm:inline"><Chip tone="lavender">Action suggested</Chip></span>}
               {suggestion && <span className="shrink-0 sm:hidden"><Chip tone="lavender">Action</Chip></span>}
-              <span className="shrink-0"><Chip tone={tone(c.status)}>{c.status}</Chip></span>
+              <span className="shrink-0"><Chip tone={tone(c.status)}>{statusLabel(c.status)}</Chip></span>
             </button>
             {expanded === c.id && (
               <div className="mt-4 border-t border-line pt-4">

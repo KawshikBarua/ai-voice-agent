@@ -594,4 +594,11 @@ VALUES (1, 'AI receptionist', E'Never miss\nanother call.',
 ALTER TABLE refreshtokens ADD COLUMN IF NOT EXISTS sessionid uuid;
 CREATE INDEX IF NOT EXISTS ix_refreshtokens_session_active ON refreshtokens (sessionid) WHERE NOT revoked;
 
+-- Calls in progress. The voice agent reports a call as it starts and every 30 seconds while it lasts
+-- (status 'InProgress'), and LastReportedAt is when the API last heard about it. A call that goes two
+-- minutes without a report is ended at the length last reported, so its minutes are billed even when
+-- its final report is lost. Added after the first release, so it is a column added here.
+ALTER TABLE calllogs ADD COLUMN IF NOT EXISTS lastreportedat timestamp;
+CREATE INDEX IF NOT EXISTS ix_calllogs_inprogress ON calllogs (lastreportedat) WHERE status = 'InProgress' AND NOT isdeleted;
+
 COMMIT;

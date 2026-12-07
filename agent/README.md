@@ -72,7 +72,10 @@ API's `appsettings.Local.json`, prompting for each.
 
 ## Call records
 
-As a call ends, the worker reports it to the API. LiveKit's webhook is the net under that: point one at
+The worker reports each call to the API as it starts and every 30 seconds while it lasts, so the call
+shows as in progress and its minutes count while it runs. As the call ends, it sends the full report.
+If the API hears nothing about a call for two minutes, it closes the call at the length last reported, so
+a call is still billed when its final report is lost. LiveKit's webhook is a second net: point one at
 `https://<your-public-url>/api/v1/webhooks/livekit` in LiveKit Cloud → Settings → Webhooks, and a phone
 call is still recorded and billed if the worker is lost mid-call.
 
@@ -120,7 +123,9 @@ on a desktop that was busy with other work, calls were left with no agent at as 
   while the agent is thinking; `THINKING_SOUND=off` turns it off.
 - **Ending the call.** The agent only hangs up once the caller has said they are done or goodbye, and
   always says goodbye first. A caller who goes quiet is asked whether they are still there before the
-  call is closed. If the speech or language service fails mid-call, the caller hears an apology instead
+  call is closed. A call ends after 10 minutes (`MAX_CALL_MINUTES`): a minute before, the agent is told
+  to wrap up, and at the limit it finishes its sentence, says the call has reached its time limit, and
+  hangs up. If the speech or language service fails mid-call, the caller hears an apology instead
   of silence.
 - **Speed.** Replies are drafted while the caller is finishing (preemptive generation; the draft is only
   spoken once their turn ends), turn-taking adapts to the caller's pace, and Gemini runs with low

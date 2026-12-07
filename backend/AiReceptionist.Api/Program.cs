@@ -121,6 +121,8 @@ builder.Services.AddScoped<IKnowledgeLookupService, KnowledgeLookupService>();
 // ends, and LiveKit's webhook is the net under that; both record through the same service.
 builder.Services.AddHttpClient<ILiveKitService, LiveKitService>();
 builder.Services.AddScoped<ICallRecorder, CallRecorder>();
+// Ends calls still marked in progress once the agent has stopped reporting them.
+builder.Services.AddHostedService<QuietCallWorker>();
 
 // Transferred-call intent capture: mine transcripts for booking intent (Anthropic)
 builder.Services.AddHttpClient<ICallIntentService, CallIntentService>();
@@ -278,10 +280,12 @@ builder.Services.AddRateLimiter(options =>
     };
     options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(ctx =>
     {
-        // The agent's live-call tools and LiveKit's webhooks arrive from few IPs at high volume —
-        // give them their own generous bucket so calls are never throttled mid-conversation.
+        // The agent's live-call tools, its call configs and reports (one every half minute for every
+        // call in progress), and LiveKit's webhooks arrive from few IPs at high volume — give them their
+        // own generous bucket so calls are never throttled mid-conversation, nor refused at the start.
         var path = ctx.Request.Path.Value ?? "";
         if (path.StartsWith("/api/v1/ai/tools", StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWith("/api/v1/voice/agent", StringComparison.OrdinalIgnoreCase) ||
             path.StartsWith("/api/v1/webhooks", StringComparison.OrdinalIgnoreCase))
             // Per client IP: one shared bucket would let any anonymous caller use it up and cut
             // off live calls and the Stripe and LiveKit webhooks for everybody.

@@ -349,10 +349,13 @@ public class BillingRepository : IBillingRepository
         // Claim first, total second, both inside one transaction. The other order leaves a window
         // in which a call recorded between the two is stamped as billed without ever being added
         // up — a minute the customer used, marked paid for, and charged to nobody.
+        //
+        // A call still in progress is left for the next period. Claimed now, it would be billed at its
+        // length so far, and the rest of it never: a claimed call's length is frozen.
         await conn.ExecuteAsync($@"
             UPDATE CallLogs SET BilledPeriodEnd = @periodEndUtc
             WHERE OrganizationId = @orgId AND {BillingSchema.UnbilledPredicate}
-              AND StartedAt < @periodEndUtc",
+              AND StartedAt < @periodEndUtc AND Status <> 'InProgress'",
             new { orgId, periodEndUtc }, tx);
 
         // Reads back what is stamped rather than reusing the update's row count, which makes this

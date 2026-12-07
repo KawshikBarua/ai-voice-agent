@@ -33,18 +33,37 @@ public interface ICallRepository
     /// periods, because an invoice that has gone out stays exactly
     /// as it was issued. Such a call is reported through <see cref="CallCorrection.LockedByInvoice"/> so
     /// the difference can be seen and credited by hand rather than silently re-billed.
+    ///
+    /// A reading of a call still in progress never changes its status. Any other reading ends a call
+    /// that was in progress: with the status it gives, or as Completed when it gives none.
     /// </summary>
     Task<CallCorrection?> ReconcileAsync(int orgId, CallReading fresh);
+
+    /// <summary>Links a call to a customer, unless it is linked already. True when it was linked.</summary>
+    Task<bool> LinkCustomerAsync(int orgId, int callLogId, int customerId);
+
+    /// <summary>Calls still marked in progress that nothing has reported on for
+    /// <paramref name="quietFor"/>, longest-quiet first.</summary>
+    Task<IReadOnlyList<QuietCall>> ListQuietCallsAsync(TimeSpan quietFor, int max);
 }
 
-/// <summary>What a <see cref="ICallRepository.ReconcileAsync"/> did to a call's duration.</summary>
-public sealed record CallCorrection(int CallLogId, int PreviousSeconds, int CurrentSeconds, DateTime? BilledPeriodEnd)
+/// <summary>What a <see cref="ICallRepository.ReconcileAsync"/> did to a call, and the call as it now
+/// stands. The columns come back in this order, which is how Dapper finds the constructor.</summary>
+public sealed record CallCorrection(int CallLogId, int PreviousSeconds, int CurrentSeconds, DateTime? BilledPeriodEnd,
+    string PreviousStatus, string CurrentStatus, int? CustomerId, string FromNumber, string? Summary)
 {
     public bool DurationChanged => PreviousSeconds != CurrentSeconds;
 
     /// <summary>The call's minutes were already on a closed period, so its duration was kept.</summary>
     public bool LockedByInvoice => BilledPeriodEnd is not null;
+
+    /// <summary>This reading is the one that ended the call: it was in progress before, and is not now.
+    /// Exactly one reading of a call can see this, because the row is locked from read to write.</summary>
+    public bool Ended => PreviousStatus == CallStatus.InProgress && CurrentStatus != CallStatus.InProgress;
 }
+
+/// <summary>A call still marked in progress that has stopped reporting.</summary>
+public sealed record QuietCall(int OrganizationId, string ExternalCallId, int DurationSeconds, DateTime LastReportedAt);
 
 public class CallRepository : ICallRepository
 {
@@ -124,9 +143,10 @@ public class CallRepository : ICallRepository
             // IsTrial is decided here, from the organization's trial window as it stands when the
             // call is recorded — the one moment that is known to be right (see DbInitializer).
             return await conn.ExecuteScalarAsync<int>(@"
-                INSERT INTO CallLogs (OrganizationId, CustomerId, ExternalCallId, FromNumber, Direction, Status, DurationSeconds, Transcript, RecordingUrl, Summary, StartedAt, IsTrial)
+                INSERT INTO CallLogs (OrganizationId, CustomerId, ExternalCallId, FromNumber, Direction, Status, DurationSeconds, Transcript, RecordingUrl, Summary, StartedAt, IsTrial, LastReportedAt)
                 SELECT @OrganizationId, @CustomerId, @ExternalCallId, @FromNumber, @Direction, @Status, @DurationSeconds, @Transcript, @RecordingUrl, @Summary, @StartedAt,
-                       COALESCE(o.TrialEndsAt > @StartedAt AND COALESCE(o.TrialStartedAt, @StartedAt) <= @StartedAt, false)
+                       COALESCE(o.TrialEndsAt > @StartedAt AND COALESCE(o.TrialStartedAt, @StartedAt) <= @StartedAt, false),
+                       (now() AT TIME ZONE 'utc')
                 FROM Organizations o WHERE o.Id = @OrganizationId
                 RETURNING Id", call);
         }
@@ -155,34 +175,72 @@ public class CallRepository : ICallRepository
         using var conn = _db.Create();
         // RETURNING only sees the row as written, so the values being replaced are read by the
         // locking subquery first: FOR UPDATE holds the row from that read to the write, so what is
-        // reported as "previous" is exactly what this statement overwrote.
+        // reported as "previous" is exactly what this statement overwrote — and of two readings that
+        // arrive together, only one sees the call go from in progress to ended.
+        //
+        // Status: a reading of a call still in progress (the agent's half-minute report) leaves it as it
+        // is, so one that arrives late cannot reopen a call that has ended. Any other reading ends it —
+        // as the status it gives, or Completed when it gives none (LiveKit's webhook, a quiet call).
         return await conn.QuerySingleOrDefaultAsync<CallCorrection>(@"
             UPDATE CallLogs c SET
                 DurationSeconds = CASE WHEN @seconds IS NOT NULL AND c.BilledPeriodEnd IS NULL
                                             AND @seconds > c.DurationSeconds
                                        THEN @seconds ELSE c.DurationSeconds END,
-                Status       = COALESCE(@status, c.Status),
+                Status       = CASE WHEN @inProgress THEN c.Status
+                                    WHEN @status IS NOT NULL THEN @status
+                                    WHEN c.Status = 'InProgress' THEN 'Completed'
+                                    ELSE c.Status END,
                 Transcript   = COALESCE(@transcript, c.Transcript),
                 RecordingUrl = COALESCE(@recordingUrl, c.RecordingUrl),
-                Summary      = COALESCE(@summary, c.Summary)
-            FROM (SELECT Id, DurationSeconds, BilledPeriodEnd FROM CallLogs
+                Summary      = COALESCE(@summary, c.Summary),
+                LastReportedAt = (now() AT TIME ZONE 'utc')
+            FROM (SELECT Id, DurationSeconds, BilledPeriodEnd, Status FROM CallLogs
                   WHERE OrganizationId = @orgId AND ExternalCallId = @callId AND NOT IsDeleted
                   FOR UPDATE) old
             WHERE c.Id = old.Id
             RETURNING c.Id AS CallLogId,
                       old.DurationSeconds AS PreviousSeconds,
                       c.DurationSeconds AS CurrentSeconds,
-                      old.BilledPeriodEnd AS BilledPeriodEnd",
+                      old.BilledPeriodEnd AS BilledPeriodEnd,
+                      old.Status AS PreviousStatus,
+                      c.Status AS CurrentStatus,
+                      c.CustomerId, c.FromNumber, c.Summary",
             new
             {
                 orgId,
                 callId = fresh.CallId,
                 seconds = fresh.DurationSeconds > 0 ? fresh.DurationSeconds : (int?)null,
-                status = fresh.Status,
+                inProgress = fresh.InProgress,
+                status = fresh.InProgress ? null : fresh.Status,
                 transcript = fresh.Transcript,
                 recordingUrl = fresh.RecordingUrl,
                 summary = fresh.Summary,
             });
+    }
+
+    public async Task<bool> LinkCustomerAsync(int orgId, int callLogId, int customerId)
+    {
+        using var conn = _db.Create();
+        return await conn.ExecuteAsync(@"
+            UPDATE CallLogs SET CustomerId = @customerId
+            WHERE OrganizationId = @orgId AND Id = @callLogId AND CustomerId IS NULL",
+            new { orgId, callLogId, customerId }) > 0;
+    }
+
+    public async Task<IReadOnlyList<QuietCall>> ListQuietCallsAsync(TimeSpan quietFor, int max)
+    {
+        using var conn = _db.Create();
+        // Read from IX_CallLogs_InProgress, which holds only the calls still in progress. The cut-off is
+        // worked out by the database from its own clock, the same one that stamped LastReportedAt.
+        return (await conn.QueryAsync<QuietCall>(@"
+            SELECT OrganizationId, ExternalCallId, DurationSeconds,
+                   COALESCE(LastReportedAt, CreatedAt) AS LastReportedAt
+            FROM CallLogs
+            WHERE Status = 'InProgress' AND NOT IsDeleted AND ExternalCallId IS NOT NULL
+              AND COALESCE(LastReportedAt, CreatedAt) < (now() AT TIME ZONE 'utc') - make_interval(secs => @seconds)
+            ORDER BY 4
+            LIMIT @max",
+            new { seconds = quietFor.TotalSeconds, max })).AsList();
     }
 }
 

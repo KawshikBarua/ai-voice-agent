@@ -248,7 +248,7 @@ public class CallLog
     public string? ExternalCallId { get; set; }
     public string FromNumber { get; set; } = "";
     public string Direction { get; set; } = "Inbound";
-    public string Status { get; set; } = "Completed"; // Completed | Missed | Transferred
+    public string Status { get; set; } = "Completed"; // InProgress | Completed | Missed | Transferred (see CallStatus)
     public int DurationSeconds { get; set; }
     public string? Transcript { get; set; }
     public string? RecordingUrl { get; set; }

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { agentSpokeSinceCaller, callerSoundsFinished, holdLines, saidGoodbye } from './conversation.ts';
+import {
+  TIME_LIMIT_FAREWELL, agentSpokeSinceCaller, callerSoundsFinished, holdLines, maxCallMs, saidGoodbye,
+} from './conversation.ts';
 
 test('a goodbye is recognised in what the agent said', () => {
   for (const text of ['Thanks for calling, goodbye!', 'Okay, bye for now.', 'Have a great rest of your day.', 'Take care.'])
@@ -46,4 +48,17 @@ test('whether the agent already spoke since the caller', () => {
   assert.ok(agentSpokeSinceCaller([user, agent, call]));
   assert.ok(!agentSpokeSinceCaller([agent, user, call]));
   assert.ok(!agentSpokeSinceCaller([]));
+});
+
+test('calls are limited to ten minutes unless MAX_CALL_MINUTES gives another positive number', () => {
+  assert.equal(maxCallMs(undefined), 600_000);
+  assert.equal(maxCallMs(''), 600_000);
+  assert.equal(maxCallMs('  '), 600_000);
+  assert.equal(maxCallMs('15'), 900_000);
+  assert.equal(maxCallMs(' 2.5 '), 150_000);
+  for (const bad of ['0', '-5', 'ten', 'Infinity']) assert.equal(maxCallMs(bad), 600_000, bad);
+});
+
+test('the time-limit farewell counts as a goodbye, so it is never followed by a second one', () => {
+  assert.ok(saidGoodbye(TIME_LIMIT_FAREWELL));
 });

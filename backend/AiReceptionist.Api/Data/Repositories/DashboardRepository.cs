@@ -187,7 +187,8 @@ public class DashboardRepository : IDashboardRepository
               (SELECT COUNT(*) FROM CallLogs WHERE OrganizationId=@orgId AND IsDeleted = false AND Status='Missed'
                  AND StartedAt >= @todayStartUtc AND StartedAt < @todayEndUtc) AS MissedCallsToday,
               (SELECT COALESCE(AVG(CAST(DurationSeconds AS FLOAT)),0) FROM CallLogs
-                 WHERE OrganizationId=@orgId AND IsDeleted = false AND DurationSeconds > 0) AS AvgCallSeconds,
+                 WHERE OrganizationId=@orgId AND IsDeleted = false AND DurationSeconds > 0
+                   AND Status <> 'InProgress') AS AvgCallSeconds,
 
               -- Exact talk time rounded up once, through the invoice's own expression, so no tile
               -- on this page can count a minute differently from the bill.

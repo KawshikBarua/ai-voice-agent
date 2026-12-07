@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
-import { OUTAGE_MESSAGE, configForCall, fetchAgentConfigByNumber, openingLine } from './frontly.ts';
+import {
+  OUTAGE_MESSAGE, configForCall, fetchAgentConfigByNumber, openingLine, reportCall, reportCallProgress,
+} from './frontly.ts';
 
 const realFetch = globalThis.fetch;
 afterEach(() => {
@@ -143,4 +145,39 @@ test('a blank greeting still opens the call, with the business name', () => {
 
 test('the outage message asks the caller to call back', () => {
   assert.match(OUTAGE_MESSAGE, /try again/);
+});
+
+// ---- Reporting calls: while they run, and once they end ----
+
+const posted = (respond: () => Response) => {
+  process.env.FRONTLY_API_BASE_URL = 'http://api.test';
+  process.env.FRONTLY_AGENT_KEY = 'k'.repeat(40);
+  const bodies: Record<string, unknown>[] = [];
+  globalThis.fetch = async (_url, init) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    return respond();
+  };
+  return bodies;
+};
+
+const live = { callId: 'room-1', fromNumber: '+15550100151', webCall: false, startedAtMs: 1_000, endedAtMs: 31_000 };
+
+test('a live call is reported as in progress, to the same endpoint as its end', async () => {
+  const bodies = posted(() => new Response('{}', { status: 200 }));
+  await reportCallProgress(7, live);
+  assert.deepEqual(bodies, [{ ...live, transferred: false, inProgress: true }]);
+});
+
+test('a live report that fails is not retried: the next one is half a minute away', async () => {
+  const bodies = posted(() => new Response('boom', { status: 502 }));
+  await assert.rejects(reportCallProgress(7, live), /502/);
+  assert.equal(bodies.length, 1);
+});
+
+test('the report of a finished call says nothing about being in progress', async () => {
+  const bodies = posted(() => new Response('{}', { status: 200 }));
+  await reportCall(7, { ...live, transferred: true, transcript: 'Caller: hi' });
+  assert.equal(bodies.length, 1);
+  assert.equal(bodies[0]!.inProgress, undefined);
+  assert.equal(bodies[0]!.transferred, true);
 });
