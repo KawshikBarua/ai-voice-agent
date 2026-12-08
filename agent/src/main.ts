@@ -423,6 +423,8 @@ function callControls(ctx: JobContext, session: voice.AgentSession, call: CallIn
   const controls: CallControls = {
     call,
     transferred: false,
+    heldAtMs: 0,
+    handedOverAtMs: 0,
 
     endCall(options = {}) {
       if (ending) return undefined;

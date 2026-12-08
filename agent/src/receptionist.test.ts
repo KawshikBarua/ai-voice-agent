@@ -2,7 +2,7 @@ import { llm } from '@livekit/agents';
 import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
 import type { AgentConfig, ToolConfig } from './frontly.ts';
-import { type CallControls, createStageAgent } from './receptionist.ts';
+import { type CallControls, createStageAgent, enterStage } from './receptionist.ts';
 
 const custom = (name: string): ToolConfig => ({
   kind: 'custom',
@@ -39,14 +39,21 @@ const config: AgentConfig = {
 let ended = 0;
 const controls: CallControls = {
   transferred: false,
+  heldAtMs: 0,
+  handedOverAtMs: 0,
   call: { orgId: 7, callId: 'room-1', fromNumber: '+15550001111' },
   endCall: () => void ended++,
   transfer: async (to) => `transferred to ${to}`,
 };
 
-// The run context a tool receives; the agent's tools only read the session's current agent.
+// The run context a tool receives: the session's current agent, its conversation, and a voice that
+// says nothing (the hold-line tests below record what it says).
 const runOptions = (agent: unknown) =>
-  ({ ctx: { session: { currentAgent: agent } }, toolCallId: 'call-1', abortSignal: new AbortController().signal }) as never;
+  ({
+    ctx: { session: { currentAgent: agent, history: { items: [] }, say: () => undefined } },
+    toolCallId: 'call-1',
+    abortSignal: new AbortController().signal,
+  }) as never;
 
 const realFetch = globalThis.fetch;
 afterEach(() => {
@@ -160,53 +167,167 @@ test('a refused end_call reaches the model as its answer, so the call carries on
   }
 });
 
-test('a slow tool plays a hold line, unless the model already said something itself', async () => {
-  process.env.FRONTLY_API_BASE_URL = 'http://api.test';
-  process.env.FRONTLY_AGENT_KEY = 'k'.repeat(40);
-  globalThis.fetch = async () => new Response('{"result":"ok"}', { status: 200 });
+// ---- Hold lines: call 1552 (2026-12-07) went silent for twelve seconds after "make an appointment for
+// the next time slot available": a hand-over, a 70 ms check_availability and the model call after it,
+// with nothing said in between. The caller's "hello?" then cut off the answer as it was ready.
 
-  const run = async (history: { type: string; role: string; textContent: string }[]) => {
-    const said: string[] = [];
-    let timing: unknown;
-    const ctx = {
+/** A tool's run context as the SDK hands it over, recording what the caller would hear and when. */
+function toolRun(history: object[], events: string[], filler = async (_source: () => unknown, _timing: unknown,
+  fn: () => Promise<unknown>) => fn()) {
+  return {
+    ctx: {
       session: {
         history: { items: history },
         say: (text: string, options: unknown) => {
-          said.push(text);
+          events.push(`say: ${text}`);
           assert.deepEqual(options, { addToChatCtx: false });
           return { id: 'speech' };
         },
       },
-      // Stands in for the SDK's scheduler: two idle gaps go by while the tool runs.
-      filler: async (source: () => unknown, options: unknown, fn: () => Promise<unknown>) => {
-        timing = options;
-        source();
-        source();
-        return fn();
-      },
-    };
-    const agent = createStageAgent(config, 'triage', controls);
-    const quiet = console.info;
-    console.info = () => {};
-    try {
-      const reply = await agent.toolCtx.functionTools['lookup_info']!.execute(
-        { question: 'hours' },
-        { ctx, toolCallId: 'call-1', abortSignal: new AbortController().signal } as never,
-      );
-      assert.equal(reply, '{"result":"ok"}');
-    } finally {
-      console.info = quiet;
-    }
-    return { said, timing };
+      // Whatever the model said before calling the tool has finished playing.
+      waitForPlayout: async () => void events.push('played'),
+      filler,
+    },
+    toolCallId: 'call-1',
+    abortSignal: new AbortController().signal,
+  } as never;
+}
+
+const caller = (textContent: string, createdAt = 1_000) => ({ type: 'message', role: 'user', textContent, createdAt });
+
+async function runCheckAvailability(fresh: CallControls, history: object[], events: string[],
+  filler?: Parameters<typeof toolRun>[2]) {
+  process.env.FRONTLY_API_BASE_URL = 'http://api.test';
+  process.env.FRONTLY_AGENT_KEY = 'k'.repeat(40);
+  globalThis.fetch = async () => {
+    events.push('api');
+    return new Response('{"slots":["09:00","09:30"]}', { status: 200 });
   };
+  const agent = createStageAgent(config, 'scheduling', fresh);
+  const quiet = console.info;
+  console.info = () => {};
+  try {
+    const reply = await agent.toolCtx.functionTools['check_availability']!.execute({ date: 'today' }, toolRun(history, events, filler));
+    events.push(`result: ${reply}`);
+  } finally {
+    console.info = quiet;
+  }
+}
 
-  const fresh = await run([{ type: 'message', role: 'user', textContent: 'What time do you close?' }]);
-  assert.deepEqual(fresh.said, ['One moment, let me check that for you.', "Thanks for bearing with me, it's just coming through."]);
-  assert.deepEqual(fresh.timing, { delay: 350, interval: 4_000, maxSteps: 3 });
+test('a quick tool still says its hold line, before its result goes back, when the caller has heard nothing', async () => {
+  const fresh = { ...controls, heldAtMs: 0 };
+  const events: string[] = [];
+  await runCheckAvailability(fresh, [caller('Just make an appointment for the next time slot available.')], events);
 
-  const acknowledged = await run([
-    { type: 'message', role: 'user', textContent: 'What time do you close?' },
-    { type: 'message', role: 'assistant', textContent: 'Let me have a look.' },
+  // The request goes out first and is not held up by the line; the line is queued before the result
+  // is handed back, so it plays ahead of the answer while the answer is worked out.
+  assert.deepEqual(events, ['api', 'played', "say: Let me see what we've got.", 'result: {"slots":["09:00","09:30"]}']);
+  assert.ok(fresh.heldAtMs > 0);
+});
+
+test('no hold line when the model spoke before the tool, or the caller already heard one since they spoke', async () => {
+  const spoke: string[] = [];
+  await runCheckAvailability({ ...controls, heldAtMs: 0 },
+    [caller('Is Thursday free?'), { type: 'message', role: 'assistant', textContent: 'Let me check.' }], spoke);
+  assert.ok(!spoke.some((e) => e.startsWith('say:')), spoke.join(' | '));
+
+  const held: string[] = [];
+  await runCheckAvailability({ ...controls, heldAtMs: 2_000 }, [caller('Is Thursday free?', 1_000)], held);
+  assert.ok(!held.some((e) => e.startsWith('say:')), held.join(' | '));
+
+  // A line said before the caller's latest words does not count: they have heard nothing since.
+  const earlier: string[] = [];
+  await runCheckAvailability({ ...controls, heldAtMs: 500 }, [caller('Is Thursday free?', 1_000)], earlier);
+  assert.ok(earlier.includes("say: Let me see what we've got."), earlier.join(' | '));
+});
+
+test('a hand-over line does not hold back the tool\'s line: each covers its own model call', async () => {
+  // Call 1552's timing: "Sure, one moment." covers the new stage's first model call; the tool's line then
+  // covers the four seconds the model took to turn the free slots into words.
+  const events: string[] = [];
+  await runCheckAvailability({ ...controls, heldAtMs: 0, handedOverAtMs: 2_000 },
+    [caller('Just make an appointment for the next time slot available.', 1_000)], events);
+  assert.ok(events.includes("say: Let me see what we've got."), events.join(' | '));
+});
+
+test('a slow tool adds the later reassurance on the filler\'s timing', async () => {
+  const events: string[] = [];
+  let timing: unknown;
+  await runCheckAvailability({ ...controls, heldAtMs: 0 }, [caller('Any time tomorrow?')], events,
+    async (source, options, fn) => {
+      timing = options;
+      // Stands in for the SDK's scheduler: two quiet gaps go by while the tool runs.
+      source();
+      source();
+      return fn();
+    });
+  assert.deepEqual(events.filter((e) => e.startsWith('say:')), [
+    "say: Let me see what we've got.",
+    "say: Thanks for bearing with me, it's just coming through.",
+    'say: Sorry about the wait. Nearly there.',
   ]);
-  assert.deepEqual(acknowledged.said, ["Thanks for bearing with me, it's just coming through."]);
+  assert.deepEqual(timing, { delay: 2_500, interval: 4_000, maxSteps: 2 });
+});
+
+test('a tool that fails while its hold line is said still reaches the model as a ToolError', async () => {
+  process.env.FRONTLY_API_BASE_URL = 'http://api.test';
+  process.env.FRONTLY_AGENT_KEY = 'k'.repeat(40);
+  globalThis.fetch = async () => new Response('boom', { status: 500 });
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => void unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  const quiet = console.error;
+  console.error = () => {};
+  try {
+    const run = toolRun([caller('Any time tomorrow?')], []) as { ctx: { waitForPlayout: () => Promise<void> } };
+    // The answer fails while the line before the tool is still playing.
+    run.ctx.waitForPlayout = () => new Promise((resolve) => setTimeout(resolve, 20));
+    const agent = createStageAgent(config, 'scheduling', { ...controls, heldAtMs: 0 });
+    await assert.rejects(
+      agent.toolCtx.functionTools['check_availability']!.execute({ date: 'today' }, run as never),
+      (error: unknown) => error instanceof llm.ToolError,
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(unhandled, []);
+  } finally {
+    console.error = quiet;
+    process.off('unhandledRejection', onUnhandled);
+  }
+});
+
+test('a hand-over says a short line before the next stage answers, when the caller has heard nothing', () => {
+  const events: string[] = [];
+  const session = (items: object[]) => ({
+    history: { items: items as never },
+    say: (text: string, options: unknown) => {
+      events.push(`say: ${text}`);
+      assert.deepEqual(options, { addToChatCtx: false });
+    },
+    generateReply: () => void events.push('reply'),
+  });
+
+  const fresh = { ...controls, heldAtMs: 0, handedOverAtMs: 0 };
+  enterStage(session([caller('Just make an appointment for the next time slot available.')]), fresh);
+  // The line is queued first; the reply's model call starts at once and plays after it.
+  assert.deepEqual(events, ['say: Sure, one moment.', 'reply']);
+  assert.ok(fresh.handedOverAtMs > 0);
+  assert.equal(fresh.heldAtMs, 0, 'the tool that may follow still says its own line');
+
+  // A second hand-over in the same turn, or one after a tool's line, adds nothing: the caller just heard one.
+  for (const said of [{ handedOverAtMs: 2_000 }, { heldAtMs: 2_000 }]) {
+    events.length = 0;
+    enterStage(session([caller('Book me in for nine.', 1_000)]), { ...controls, ...said });
+    assert.deepEqual(events, ['reply'], JSON.stringify(said));
+  }
+
+  // The stage being left already said something: the next stage just answers.
+  events.length = 0;
+  enterStage(session([caller('Book me in.'), { type: 'message', role: 'assistant', textContent: "Sure, let's find a time." }]),
+    { ...controls, heldAtMs: 0 });
+  assert.deepEqual(events, ['reply']);
+
+  // Hand-overs later in the call take the next line, so the caller does not hear the same one twice.
+  events.length = 0;
+  enterStage(session([{ type: 'agent_handoff' }, caller('And another one for my wife.')]), { ...controls, heldAtMs: 0 });
+  assert.deepEqual(events, ['say: Okay, one second.', 'reply']);
 });

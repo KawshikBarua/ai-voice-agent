@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  TIME_LIMIT_FAREWELL, agentSpokeSinceCaller, callerSoundsFinished, holdLines, maxCallMs, saidGoodbye,
+  TIME_LIMIT_FAREWELL, agentSpokeSinceCaller, callerHeardSince, callerSoundsFinished, holdLines, maxCallMs, saidGoodbye,
 } from './conversation.ts';
 
 test('a goodbye is recognised in what the agent said', () => {
@@ -48,6 +48,18 @@ test('whether the agent already spoke since the caller', () => {
   assert.ok(agentSpokeSinceCaller([user, agent, call]));
   assert.ok(!agentSpokeSinceCaller([agent, user, call]));
   assert.ok(!agentSpokeSinceCaller([]));
+});
+
+test('whether the caller has heard anything since they spoke: the agent, or a hold line after them', () => {
+  const user = { type: 'message', role: 'user', textContent: 'Next free slot, please.', createdAt: 5_000 };
+  const agent = { type: 'message', role: 'assistant', textContent: 'Let me check.', createdAt: 6_000 };
+  const call = { type: 'function_call', createdAt: 6_500 };
+  assert.ok(!callerHeardSince([user, call], 0));
+  assert.ok(!callerHeardSince([user, call], 4_000), 'a hold line before their words does not count');
+  assert.ok(callerHeardSince([user, call], 7_000));
+  assert.ok(callerHeardSince([user, agent, call], 0));
+  assert.ok(!callerHeardSince([agent, user], 0));
+  assert.ok(!callerHeardSince([], 0));
 });
 
 test('calls are limited to ten minutes unless MAX_CALL_MINUTES gives another positive number', () => {

@@ -105,11 +105,21 @@ export function holdLines(tool: { name: string; whileWaiting?: string | null }):
   ];
 }
 
+/**
+ * Said when the caller's request moves the call to another stage (from finding out what they need to
+ * finding a time, say) and nothing has been said since they spoke. The next stage still has its answer
+ * to work out, often a model call, a tool and a second model call, and the caller hears this meanwhile.
+ * Kept short and neutral: it comes before whatever that stage says first, question or answer.
+ */
+export const HANDOFF_LINES = ['Sure, one moment.', 'Okay, one second.', 'Right, bear with me.'] as const;
+
 /** The parts of a chat item this module reads. */
 export interface SpokenItem {
   type: string;
   role?: string;
   textContent?: string;
+  /** Unix milliseconds. */
+  createdAt?: number;
 }
 
 /**
@@ -123,4 +133,19 @@ export function agentSpokeSinceCaller(items: readonly SpokenItem[]): boolean {
     return item.role === 'assistant';
   }
   return false;
+}
+
+/**
+ * Whether the caller has heard anything since they last spoke: the agent's own words, or a hold line
+ * said after them. Hold lines stay out of the conversation, so when the last one was said (Unix
+ * milliseconds, 0 for never) is passed in and compared with when the caller's last words came in.
+ */
+export function callerHeardSince(items: readonly SpokenItem[], heldAtMs: number): boolean {
+  if (agentSpokeSinceCaller(items)) return true;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i]!;
+    if (item.type === 'message' && item.role === 'user' && item.textContent?.trim())
+      return heldAtMs > (item.createdAt ?? 0);
+  }
+  return heldAtMs > 0;
 }

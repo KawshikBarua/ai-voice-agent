@@ -5,7 +5,7 @@
 // CallFlowBuilder.
 
 import { llm, voice } from '@livekit/agents';
-import { agentSpokeSinceCaller, holdLines } from './conversation.ts';
+import { HANDOFF_LINES, type SpokenItem, callerHeardSince, holdLines } from './conversation.ts';
 import { type AgentConfig, type CallInfo, type ToolConfig, callTool } from './frontly.ts';
 
 /** How a stage agent reaches beyond the conversation: the call it is on, and hanging up or
@@ -14,6 +14,13 @@ export interface CallControls {
   call: CallInfo;
   /** Whether the caller was handed to a person: how the call is filed once it ends. */
   transferred: boolean;
+  /**
+   * When a tool's hold line was last said (Unix milliseconds, 0 for never). Hold lines stay out of the
+   * conversation, so this is how the next one knows the caller has just heard one.
+   */
+  heldAtMs: number;
+  /** When a hand-over line was last said (Unix milliseconds, 0 for never). */
+  handedOverAtMs: number;
   /**
    * Asks to end the call. Undefined means it is ending: the goodbye plays out, then the line drops.
    * A string means it is too soon — the caller has not said they are finished — and is what the
@@ -71,12 +78,47 @@ export function createStageAgent(config: AgentConfig, stageName: string, control
     ].join('\n\n'),
     tools,
     chatCtx: history,
-    onEnter: history
-      ? (ctx) => {
-          ctx.session.generateReply();
-        }
-      : undefined,
+    onEnter: history ? (ctx) => enterStage(ctx.session, controls) : undefined,
   });
+}
+
+/** What a stage needs from the session to speak: what has been said, and saying or generating more. */
+export interface StageSession {
+  readonly history: { readonly items: readonly SpokenItem[] };
+  say(text: string, options: { addToChatCtx: false }): unknown;
+  generateReply(): unknown;
+}
+
+/**
+ * A stage taking over the call: it answers the request that moved the call along. A handoff returns
+ * nothing to the stage being left, so nothing else would.
+ *
+ * That answer is a model call away, often a tool and a second model call too, so unless the caller has
+ * heard something since they spoke (the agent's words, or any line of this kind), a short line comes
+ * first. On call 1552 a hand-over, a tool and the call after it came to twelve seconds of silence, and the
+ * caller's "hello?" cut off the answer just as it was ready. The reply's model call starts at once and
+ * runs while the line plays. Kept out of the conversation, so the model never thinks it promised more.
+ */
+export function enterStage(session: StageSession, controls: CallControls): void {
+  if (!callerHeardSince(session.history.items, Math.max(controls.heldAtMs, controls.handedOverAtMs))) {
+    const handoffs = session.history.items.filter((item) => item.type === 'agent_handoff').length;
+    controls.handedOverAtMs = Date.now();
+    session.say(HANDOFF_LINES[handoffs % HANDOFF_LINES.length]!, { addToChatCtx: false });
+  }
+  session.generateReply();
+}
+
+/**
+ * Says a tool's `line`, unless the caller has already heard something since they last spoke: the
+ * agent's own words or another tool's hold line. So the caller is never left in silence while the
+ * answer is worked out, and never hears the same kind of line twice over. A hand-over line does not
+ * hold it back: that one covers the new stage's first model call, this one the call that turns the
+ * tool's answer into words, which on call 1552 took four seconds. Kept out of the conversation.
+ */
+function holdTheLine(session: Pick<StageSession, 'history' | 'say'>, controls: CallControls, line: string): void {
+  if (callerHeardSince(session.history.items, controls.heldAtMs)) return;
+  controls.heldAtMs = Date.now();
+  session.say(line, { addToChatCtx: false });
 }
 
 function functionTool(tool: ToolConfig, controls: CallControls) {
@@ -88,15 +130,24 @@ function functionTool(tool: ToolConfig, controls: CallControls) {
         parameters: tool.parameters ?? undefined,
         execute: async (args, options) => {
           const started = Date.now();
-          const run = () => callTool(controls.call, tool.name, args);
-          // The tests (and any caller without a live session) pass a bare context with no filler.
+          // How long the API took, apart from any wait for a hold line to play.
+          let answeredMs = 0;
+          const request = callTool(controls.call, tool.name, args).then((reply) => {
+            answeredMs = Date.now() - started;
+            return reply;
+          });
+          // Awaited below. Without a handler now, a failure while the hold line is being said would be an
+          // unhandled rejection, which ends the process and the call with it.
+          request.catch(() => undefined);
+          // The tests (and any caller without a live session) pass a bare context with no session.
           const ctx = options?.ctx as voice.RunContext | undefined;
           try {
+            if (ctx?.session) await sayFirstHoldLine(ctx, controls, tool);
             const reply = typeof ctx?.filler === 'function'
-              ? await ctx.filler(holdSource(ctx, tool), HOLD_TIMING, run)
-              : await run();
+              ? await ctx.filler(laterHoldLines(ctx, controls, tool), HOLD_TIMING, () => request)
+              : await request;
             console.info(`[${controls.call.callId}] tool ${tool.name} ${JSON.stringify(args)} -> ` +
-              `${reply.length} chars in ${Date.now() - started} ms`);
+              `${reply.length} chars in ${answeredMs} ms`);
             return reply;
           } catch (error) {
             console.error(error);
@@ -135,23 +186,42 @@ function functionTool(tool: ToolConfig, controls: CallControls) {
 }
 
 /**
- * When the hold lines play: the first a moment after the agent has gone quiet with the tool still
- * running, so a quick lookup passes with no line at all; then again every few seconds while the
- * wait goes on. Anything the caller says resets the clock, so a line never talks over them.
+ * The tool's first hold line ("let me have a look"), unless the caller has heard something since they
+ * spoke. However quick the tool, its answer needs another model call before anything can be said, so
+ * the line no longer waits to see whether the tool itself is slow: a 70 ms lookup used to pass with no
+ * line at all, followed by seconds of silence while the answer was worked out.
+ *
+ * It waits only for whatever the model said before calling the tool to finish playing, so a "let me
+ * check" of its own is never followed by a second one. It is queued before the tool's result is handed
+ * back, so it plays ahead of the answer, and the answer's model call runs while it plays.
  */
-const HOLD_TIMING = { delay: 350, interval: 4_000, maxSteps: 3 } as const;
+async function sayFirstHoldLine(ctx: voice.RunContext, controls: CallControls, tool: ToolConfig) {
+  try {
+    if (typeof ctx.waitForPlayout === 'function') await ctx.waitForPlayout();
+  } catch {
+    // No step of the model's to wait for: nothing was said before the tool.
+  }
+  try {
+    holdTheLine(ctx.session, controls, holdLines(tool)[0]!);
+  } catch (error) {
+    // A nicety: the tool's answer still goes back to the model.
+    console.warn(`[${controls.call.callId}] no hold line for ${tool.name}: ${error}`);
+  }
+}
 
 /**
- * The hold lines for one run of a tool. The first is skipped when the model already said something
- * like "let me check" itself before calling the tool; the follow-ups still play if the wait drags
- * on. They are kept out of the conversation the model sees, so it never thinks it promised more.
+ * When the later hold lines play, for a tool that really is slow: once the agent has been quiet for a
+ * couple of seconds with the tool still running, and again a few seconds after that. Anything the
+ * caller says resets the clock, so a line never talks over them.
  */
-function holdSource(ctx: voice.RunContext, tool: ToolConfig) {
-  const lines = holdLines(tool);
+const HOLD_TIMING = { delay: 2_500, interval: 4_000, maxSteps: 2 } as const;
+
+/** The reassurance for a long wait ("it's just coming through"), after the first hold line. */
+function laterHoldLines(ctx: voice.RunContext, controls: CallControls, tool: ToolConfig) {
+  const lines = holdLines(tool).slice(1);
   let tick = 0;
   return () => {
-    const step = tick++;
-    if (step === 0 && agentSpokeSinceCaller(ctx.session.history.items)) return null;
-    return ctx.session.say(lines[Math.min(step, lines.length - 1)]!, { addToChatCtx: false });
+    controls.heldAtMs = Date.now();
+    return ctx.session.say(lines[Math.min(tick++, lines.length - 1)]!, { addToChatCtx: false });
   };
 }
