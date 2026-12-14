@@ -12,6 +12,9 @@
     <PackageReference Include="Dapper" Version="2.1.35" />
     <PackageReference Include="Lib.Net.Http.WebPush" Version="3.3.1" />
     <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.15" />
+    <!-- Only here to replace the 10.0.2 that JwtBearer brings in, which has CVE-2026-128145. Drop it
+         once JwtBearer asks for 10.0.16 or later itself. -->
+    <PackageReference Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
     <PackageReference Include="Npgsql" Version="8.0.9" />
     <PackageReference Include="Microsoft.Extensions.Caching.StackExchangeRedis" Version="10.0.15" />
     <PackageReference Include="Stripe.net" Version="52.3.0" />
