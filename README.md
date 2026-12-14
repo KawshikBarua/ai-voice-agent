@@ -203,7 +203,8 @@ connection, and the JWT is still what authorizes the caller.
 
 A separate ASP.NET Core 10 MVC application (`backend/AiReceptionist.SuperAdmin`, port 5300). There is
 no super admin *inside* an organization any more: the platform operator signs in here with a cookie
-session, and the tenant app exposes nothing to the `SuperAdmin` role.
+session, and the tenant app exposes nothing to the `SuperAdmin` role. Signing out, a
+new password or a restart of the console ends that session for every copy of the cookie.
 
 - **Dashboard** — every organization's revenue (paid appointments), outstanding balance, call volume
   and missed/transferred split, appointments, customers, users, AI agent state and subscription

@@ -3,6 +3,7 @@ using AiReceptionist.SuperAdmin.Data.Repositories;
 using AiReceptionist.SuperAdmin.Data.Repositories.Interface;
 using AiReceptionist.SuperAdmin.Security;
 using AiReceptionist.SuperAdmin.Services;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.RateLimiting;
 using System.Threading.RateLimiting;
@@ -27,6 +28,7 @@ builder.Configuration.AddJsonFile("appsettings.Local.json", optional: true, relo
 builder.Services.AddControllersWithViews();
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddSingleton<ConsoleMfa>();
+builder.Services.AddSingleton<ConsoleSessions>();
 
 builder.Services.AddSingleton<IDbConnectionFactory, DbConnectionFactory>();
 builder.Services.AddScoped<IPlatformAuthRepository, PlatformAuthRepository>();
@@ -101,8 +103,24 @@ builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationSc
         options.LoginPath = "/account/login";
         options.LogoutPath = "/account/logout";
         options.AccessDeniedPath = "/account/login";
-        options.ExpireTimeSpan = TimeSpan.FromHours(builder.Configuration.GetValue("Platform:SessionHours", 8));
+        options.ExpireTimeSpan = ConsoleSessions.IdleLimit(builder.Configuration);
         options.SlidingExpiration = true;
+        // A genuine cookie is not enough: signing out, a new password or losing the super admin role
+        // takes effect on the next request, for every copy of the cookie. A database error is not
+        // caught here: it is a 500, not a sign-out.
+        options.Events.OnValidatePrincipal = async context =>
+        {
+            var services = context.HttpContext.RequestServices;
+            var sessions = services.GetRequiredService<ConsoleSessions>();
+            var id = context.Principal?.FindFirst(ConsoleSessions.Claim)?.Value;
+            var hash = sessions.UserOf(id) is { } userId
+                ? await services.GetRequiredService<IPlatformAuthRepository>().SuperAdminPasswordHashAsync(userId)
+                : null;
+            if (sessions.IsLive(id, hash, DateTimeOffset.UtcNow)) return;
+
+            context.RejectPrincipal();
+            await context.HttpContext.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
+        };
     });
 
 // Every page requires a signed-in SuperAdmin unless it opts out with [AllowAnonymous].

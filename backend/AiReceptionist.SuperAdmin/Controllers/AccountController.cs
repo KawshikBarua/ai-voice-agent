@@ -20,10 +20,13 @@ public class AccountController : Controller
     private readonly ILogger<AccountController> _logger;
 
     private readonly ConsoleMfa _mfa;
+    private readonly ConsoleSessions _sessions;
 
-    public AccountController(IPlatformAuthRepository auth, ILogger<AccountController> logger, ConsoleMfa mfa)
+    public AccountController(IPlatformAuthRepository auth, ILogger<AccountController> logger, ConsoleMfa mfa,
+        ConsoleSessions sessions)
     {
         _mfa = mfa;
+        _sessions = sessions;
         _auth = auth;
         _logger = logger;
     }
@@ -58,12 +61,17 @@ public class AccountController : Controller
             return View(input);
         }
 
+        // Signing in again replaces this browser's earlier sign-in rather than leaving it live.
+        EndSession();
+        var session = _sessions.Start(user.Id, user.PasswordHash, DateTimeOffset.UtcNow);
+
         var identity = new ClaimsIdentity(
         [
             new Claim(ClaimTypes.NameIdentifier, user.Id.ToString()),
             new Claim(ClaimTypes.Name, user.FullName),
             new Claim(ClaimTypes.Email, user.Email),
             new Claim(ClaimTypes.Role, "SuperAdmin"),
+            new Claim(ConsoleSessions.Claim, session),
         ], CookieAuthenticationDefaults.AuthenticationScheme);
 
         await HttpContext.SignInAsync(CookieAuthenticationDefaults.AuthenticationScheme,
@@ -80,9 +88,13 @@ public class AccountController : Controller
     [ValidateAntiForgeryToken]
     public async Task<IActionResult> Logout()
     {
+        // Dropping the cookie only affects this browser; ending the session stops any copy of it too.
+        EndSession();
         await HttpContext.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
         return RedirectToAction(nameof(Login));
     }
+
+    private void EndSession() => _sessions.End(User.FindFirstValue(ConsoleSessions.Claim));
 
     /// <summary>A stored hash from an unexpected format throws rather than returning false, which
     /// would surface as a 500 on the login form instead of a failed sign-in.</summary>

@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using System.Security.Cryptography;
 using System.Text;
 using AiReceptionist.Api.Common;
 using AiReceptionist.Api.Controllers;
@@ -40,6 +41,7 @@ internal static class SessionTests
 
     public static async Task RunAsync()
     {
+        await OnlyItsOwnAlgorithmIsAccepted();
         await TokenNamesItsSession();
         await EndedSessionIsRefused();
         await TokensWithoutSessionAreRefused();
@@ -52,16 +54,40 @@ internal static class SessionTests
     /// on, which turns "sub" into NameIdentifier. The session claim has to survive that.</summary>
     private static async Task<ClaimsPrincipal> ReadAsync(string token)
     {
-        var key = Environment.GetEnvironmentVariable("JWT__SECRET") ?? Secret;
-        var result = await new JsonWebTokenHandler { MapInboundClaims = true }.ValidateTokenAsync(token,
-            new TokenValidationParameters
-            {
-                ValidIssuer = Issuer,
-                ValidAudience = Audience,
-                IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(key)),
-            });
+        var result = await ValidateAsync(token);
         if (!result.IsValid) throw new InvalidOperationException("Test token did not validate.", result.Exception);
         return new ClaimsPrincipal(result.ClaimsIdentity);
+    }
+
+    private static string Key => Environment.GetEnvironmentVariable("JWT__SECRET") ?? Secret;
+
+    private static Task<TokenValidationResult> ValidateAsync(string token) =>
+        new JsonWebTokenHandler { MapInboundClaims = true }.ValidateTokenAsync(token,
+            TokenService.ValidationParameters(Key, Issuer, Audience));
+
+    /// <summary>Algorithm confusion: the token's header is the sender's to write, so it must not
+    /// choose how the token is checked.</summary>
+    private static async Task OnlyItsOwnAlgorithmIsAccepted()
+    {
+        var genuine = new TokenService(Config).CreateAccessToken(Someone, Guid.NewGuid());
+        var payload = genuine.Split('.')[1];
+        string Unsigned(string header) => $"{Base64UrlEncoder.Encode(header)}.{payload}";
+        async Task<bool> Refused(string token) => !(await ValidateAsync(token)).IsValid;
+
+        Check.That(!await Refused(genuine), "the API's own access token is accepted");
+        Check.That(await Refused(Unsigned("""{"alg":"none","typ":"JWT"}""") + ".") &&
+                   await Refused(Unsigned("""{"alg":"none","typ":"JWT"}""") + "." + genuine.Split('.')[2]),
+            "an unsigned (alg none) token is refused");
+
+        using var rsa = RSA.Create(2048);
+        var rs256 = Unsigned("""{"alg":"RS256","typ":"JWT"}""");
+        Check.That(await Refused($"{rs256}.{Base64UrlEncoder.Encode(rsa.SignData(Encoding.ASCII.GetBytes(rs256), HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1))}"),
+            "a token signed with someone's own RSA key is refused");
+
+        // Signed with the real secret, so only the list of accepted algorithms can refuse it.
+        var hs512 = Unsigned("""{"alg":"HS512","typ":"JWT"}""");
+        Check.That(await Refused($"{hs512}.{Base64UrlEncoder.Encode(HMACSHA512.HashData(Encoding.UTF8.GetBytes(Key), Encoding.ASCII.GetBytes(hs512)))}"),
+            "any algorithm but HS256 is refused, even with the right secret");
     }
 
     private static string? SessionOf(ClaimsPrincipal principal) => principal.FindFirstValue(TokenService.SessionClaim);

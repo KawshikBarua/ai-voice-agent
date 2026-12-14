@@ -5,7 +5,9 @@
     dotnet run --project backend/AiReceptionist.SecurityTests
     node backend/AiReceptionist.SecurityTests/tenant-isolation.mjs http://localhost:5200
 
-The first needs no database. The second needs the API running against a local or test database;
+The first needs no database, except for one check (signing out in the middle of a token refresh) that
+is skipped unless `SECURITY_TESTS_DB` holds a connection string to a database on this computer. It
+works in a schema of its own there and drops it afterwards. The second needs the API running against a local or test database;
 it registers two throwaway businesses there and refuses any host but localhost.
 
 ## Settings

@@ -1,4 +1,3 @@
-using System.Text;
 using System.Threading.RateLimiting;
 using AiReceptionist.Api.Common;
 using AiReceptionist.Api.Data;
@@ -11,7 +10,6 @@ using Lib.Net.Http.WebPush;
 using Lib.Net.Http.WebPush.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.RateLimiting;
-using Microsoft.IdentityModel.Tokens;
 
 // One-off setup: `dotnet run --project backend/AiReceptionist.Api -- vapid` prints a fresh key
 // pair for browser notifications and exits. Kept as a command rather than generated on the fly,
@@ -231,17 +229,8 @@ if (string.IsNullOrWhiteSpace(jwtSecret) || jwtSecret.Length < 32 ||
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     .AddJwtBearer(options =>
     {
-        options.TokenValidationParameters = new TokenValidationParameters
-        {
-            ValidateIssuer = true,
-            ValidateAudience = true,
-            ValidateLifetime = true,
-            ValidateIssuerSigningKey = true,
-            ValidIssuer = builder.Configuration["Jwt:Issuer"],
-            ValidAudience = builder.Configuration["Jwt:Audience"],
-            IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtSecret)),
-            ClockSkew = TimeSpan.FromSeconds(30)
-        };
+        options.TokenValidationParameters = TokenService.ValidationParameters(
+            jwtSecret, builder.Configuration["Jwt:Issuer"], builder.Configuration["Jwt:Audience"]);
         // A valid signature and expiry are not enough: the token's session, user, role and
         // organization are read back on every request, so signing out or a revocation takes effect
         // at once (see SessionCheck). A database error is not caught here — it surfaces as a 500,

@@ -24,17 +24,37 @@ public class TokenService : ITokenService
     /// than the registered "sid", which the JWT handler would remap to another claim type on the way in.</summary>
     public const string SessionClaim = "session";
 
+    /// <summary>What access tokens are signed with, and the only algorithm accepted back.</summary>
+    private const string Algorithm = SecurityAlgorithms.HmacSha256;
+
     private readonly IConfiguration _config;
     public TokenService(IConfiguration config) => _config = config;
 
     public int AccessTokenMinutes => _config.GetValue("Jwt:AccessTokenMinutes", 15);
     public int RefreshTokenDays => _config.GetValue("Jwt:RefreshTokenDays", 7);
 
+    /// <summary>
+    /// How the API checks an access token, before SessionCheck. The algorithm is fixed here rather
+    /// than taken from the token's own header, which whoever sends the token can write.
+    /// </summary>
+    public static TokenValidationParameters ValidationParameters(string secret, string? issuer, string? audience) => new()
+    {
+        ValidateIssuer = true,
+        ValidateAudience = true,
+        ValidateLifetime = true,
+        ValidateIssuerSigningKey = true,
+        ValidIssuer = issuer,
+        ValidAudience = audience,
+        ValidAlgorithms = [Algorithm],
+        IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(secret)),
+        ClockSkew = TimeSpan.FromSeconds(30),
+    };
+
     public string CreateAccessToken(User user, Guid sessionId)
     {
         var secret = Environment.GetEnvironmentVariable("JWT__SECRET") ?? _config["Jwt:Secret"]!;
         var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(secret));
-        var creds = new SigningCredentials(key, SecurityAlgorithms.HmacSha256);
+        var creds = new SigningCredentials(key, Algorithm);
 
         var claims = new[]
         {

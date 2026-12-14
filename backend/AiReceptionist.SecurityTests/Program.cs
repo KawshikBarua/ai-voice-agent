@@ -7,6 +7,8 @@ SeedAndViewTests.Run();
 HardeningTests.Run();
 await VoiceIdentityTests.RunAsync();
 await SessionTests.RunAsync();
+await SessionDatabaseTests.RunAsync();
+ConsoleSessionTests.Run();
 await HousekeepingTests.RunAsync();
 
 Console.WriteLine(Check.Failures == 0 ? "All security checks passed." : $"{Check.Failures} check(s) failed.");

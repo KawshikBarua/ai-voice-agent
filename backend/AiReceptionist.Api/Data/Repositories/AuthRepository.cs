@@ -1,3 +1,4 @@
+using System.Data;
 using AiReceptionist.Api.Common;
 using AiReceptionist.Api.Domain;
 using Dapper;
@@ -117,14 +118,23 @@ public class AuthRepository : IAuthRepository
             new { hash = TokenHash.Compute(token) }) > 0;
     }
 
+    /// <summary>
+    /// Makes renewing and ending one user's sessions take turns, until the transaction ends. Without
+    /// it, a sign-out landing in the middle of a refresh could not see the token being added, and
+    /// left it live. Must be a statement of its own: the next statement then sees everything the
+    /// transaction it waited for committed.
+    /// </summary>
+    private static Task LockSessionsAsync(IDbConnection conn, IDbTransaction tx, int userId) =>
+        conn.ExecuteAsync("SELECT 1 FROM Users WHERE Id = @userId FOR NO KEY UPDATE", new { userId }, tx);
+
     public async Task<bool> RotateRefreshTokenAsync(string presented, RefreshToken next)
     {
         using var conn = _db.Create();
         conn.Open();
         using var tx = conn.BeginTransaction();
+        await LockSessionsAsync(conn, tx, next.UserId);
 
-        // The row lock taken here makes a second rotation of the same token wait, then find it
-        // already revoked and stop.
+        // A second rotation of the same token waits above, then finds it already revoked and stops.
         var revoked = await conn.ExecuteAsync(
             "UPDATE RefreshTokens SET Revoked = true WHERE Token = @hash AND Revoked = false",
             new { hash = TokenHash.Compute(presented) }, tx);
@@ -142,9 +152,13 @@ public class AuthRepository : IAuthRepository
     public async Task RevokeSessionAsync(int userId, Guid sessionId)
     {
         using var conn = _db.Create();
+        conn.Open();
+        using var tx = conn.BeginTransaction();
+        await LockSessionsAsync(conn, tx, userId);
         await conn.ExecuteAsync(
             "UPDATE RefreshTokens SET Revoked = true WHERE UserId = @userId AND SessionId = @sessionId AND Revoked = false",
-            new { userId, sessionId });
+            new { userId, sessionId }, tx);
+        tx.Commit();
     }
 
     public async Task<bool> IsSessionLiveAsync(int userId, int orgId, string role, Guid sessionId)
@@ -181,8 +195,12 @@ public class AuthRepository : IAuthRepository
     public async Task RevokeAllForUserAsync(int userId)
     {
         using var conn = _db.Create();
+        conn.Open();
+        using var tx = conn.BeginTransaction();
+        await LockSessionsAsync(conn, tx, userId);
         await conn.ExecuteAsync(
-            "UPDATE RefreshTokens SET Revoked = true WHERE UserId = @userId AND Revoked = false", new { userId });
+            "UPDATE RefreshTokens SET Revoked = true WHERE UserId = @userId AND Revoked = false", new { userId }, tx);
+        tx.Commit();
     }
 
     public async Task UpdatePasswordAsync(int userId, string passwordHash)
